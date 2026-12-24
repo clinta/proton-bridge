@@ -175,6 +175,7 @@ func withUser(tb testing.TB, ctx context.Context, _ *server.Server, m *proton.Ma
 			return "", nil
 		}),
 		nullUnleashService,
+		nil,
 	)
 	require.NoError(tb, err)
 	defer user.Close()

@@ -566,6 +566,7 @@ func (bridge *Bridge) addUserWithVault(
 		isNew,
 		bridge.notificationStore,
 		bridge.unleashService,
+		bridge.jmapServer,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to create user: %w", err)

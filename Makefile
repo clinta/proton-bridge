@@ -27,6 +27,7 @@ BUILD_TIME:=$(shell date +%FT%T%z)
 MACOS_MIN_VERSION_ARM64=11.0
 MACOS_MIN_VERSION_AMD64=10.15
 BUILD_ENV?=dev
+BUILD_TAGS?=sqlite_fts5
 
 BUILD_FLAGS:=-tags='${BUILD_TAGS}'
 BUILD_FLAGS_LAUNCHER:=${BUILD_FLAGS}
@@ -292,13 +293,14 @@ test-with-retry: install-test-tools gofiles
 test: gofiles
 	mkdir -p coverage/unit-${GOOS}
 	go test \
+		-tags='${BUILD_TAGS}' \
 		-v -timeout=20m -p=1 -count=1 \
 		${GOCOVERAGE} \
 		-run=${TESTRUN} ./internal/... ./pkg/... \
 		${GOCOVERDIR}/unit-${GOOS}
 
 test-race: gofiles
-	go test -v -timeout=40m -p=1 -count=1 -race -failfast -run=${TESTRUN} ./internal/... ./pkg/...
+	go test -tags='${BUILD_TAGS}' -v -timeout=40m -p=1 -count=1 -race -failfast -run=${TESTRUN} ./internal/... ./pkg/...
 
 test-integration: gofiles
 	mkdir -p coverage/integration

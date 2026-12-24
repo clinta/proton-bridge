@@ -19,15 +19,23 @@ package imapsmtpserver
 
 import (
 	"crypto/tls"
-	"fmt"
 	"net"
+	"os"
+	"strconv"
 
 	"github.com/ProtonMail/proton-bridge/v3/internal/constants"
 )
 
 func newListener(port int, useTLS bool, tlsConfig *tls.Config) (net.Listener, error) {
+	host := constants.Host
+	if v, ok := os.LookupEnv("PROTON_BRIDGE_LISTEN_HOST"); ok {
+		host = v
+	}
+
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+
 	if useTLS {
-		tlsListener, err := tls.Listen("tcp", fmt.Sprintf("%v:%v", constants.Host, port), tlsConfig)
+		tlsListener, err := tls.Listen("tcp", addr, tlsConfig)
 		if err != nil {
 			return nil, err
 		}
@@ -35,7 +43,7 @@ func newListener(port int, useTLS bool, tlsConfig *tls.Config) (net.Listener, er
 		return tlsListener, nil
 	}
 
-	netListener, err := net.Listen("tcp", fmt.Sprintf("%v:%v", constants.Host, port))
+	netListener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
 	}

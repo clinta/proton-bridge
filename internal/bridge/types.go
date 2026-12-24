@@ -35,6 +35,7 @@ type Locator interface {
 	ProvideIMAPSyncConfigPath() (string, error)
 	ProvideUnleashCachePath() (string, error)
 	ProvideNotificationsCachePath() (string, error)
+	ProvideJMAPDataPath() (string, error)
 }
 
 type ProxyController interface {

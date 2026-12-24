@@ -1,0 +1,518 @@
+// Copyright (c) 2026 Proton AG
+//
+// This file is part of Proton Mail Bridge.
+//
+// Proton Mail Bridge is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Proton Mail Bridge is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with Proton Mail Bridge.  If not, see <https://www.gnu.org/licenses/>.
+
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+
+	_ "github.com/mattn/go-sqlite3"
+)
+
+const (
+	schemaVersion       = "1"
+	maxRetainedChanges  = 50000
+	defaultBlobCacheMax = 512 * 1024 * 1024
+)
+
+// ErrCannotCalculateChanges indicates a client presented a stale, unknown, or wrong-epoch state token.
+var ErrCannotCalculateChanges = errors.New("cannotCalculateChanges")
+
+// ChangePage represents the result of a JMAP /changes lookup.
+type ChangePage struct {
+	OldState       string
+	NewState       string
+	HasMoreChanges bool
+	Created        []string
+	Updated        []string
+	Destroyed      []string
+}
+
+// Store is the per-user rebuildable SQLite + FTS5 index and blob cache.
+type Store struct {
+	dir               string
+	uploadsDir        string
+	draftsDir         string
+	cacheDir          string
+	blobCacheMaxBytes int64
+
+	db      *sql.DB
+	writeMu sync.Mutex
+	blobMu  sync.Mutex
+	epoch   string
+}
+
+// Open initializes or opens a user's JMAP SQLite store and blob directories under dir.
+func Open(dir string, blobCacheMaxBytes int64) (*Store, error) {
+	if blobCacheMaxBytes <= 0 {
+		blobCacheMaxBytes = defaultBlobCacheMax
+	}
+
+	uploadsDir := filepath.Join(dir, "uploads")
+	draftsDir := filepath.Join(dir, "drafts")
+	cacheDir := filepath.Join(dir, "cache")
+
+	for _, d := range []string{dir, uploadsDir, draftsDir, cacheDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return nil, fmt.Errorf("create jmap store dir %s: %w", d, err)
+		}
+	}
+
+	dbPath := filepath.Join(dir, "index.db")
+	dsn := fmt.Sprintf("file:%s?_busy_timeout=5000&_journal_mode=WAL&_foreign_keys=on&_synchronous=NORMAL", dbPath)
+	db, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open jmap sqlite db: %w", err)
+	}
+	db.SetMaxOpenConns(8)
+	db.SetMaxIdleConns(4)
+
+	s := &Store{
+		dir:               dir,
+		uploadsDir:        uploadsDir,
+		draftsDir:         draftsDir,
+		cacheDir:          cacheDir,
+		blobCacheMaxBytes: blobCacheMaxBytes,
+		db:                db,
+	}
+
+	if err := s.initSchema(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+
+	return s, nil
+}
+
+// Close closes the underlying SQLite connection pool.
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+// Epoch returns the random per-database epoch prefix used in state tokens.
+func (s *Store) Epoch() string {
+	return s.epoch
+}
+
+// FormatState encodes a monotonic sequence into an epoch-scoped JMAP state string.
+func (s *Store) FormatState(seq int64) string {
+	return s.epoch + ":" + strconv.FormatInt(seq, 10)
+}
+
+// ParseState validates and extracts the sequence number from an epoch-scoped state string.
+func (s *Store) ParseState(state string) (int64, bool) {
+	prefix, rest, ok := strings.Cut(state, ":")
+	if !ok || prefix != s.epoch {
+		return 0, false
+	}
+	seq, err := strconv.ParseInt(rest, 10, 64)
+	if err != nil || seq < 0 {
+		return 0, false
+	}
+	return seq, true
+}
+
+func (s *Store) initSchema() error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	if _, err := s.db.Exec(schemaSQL); err != nil {
+		return fmt.Errorf("init jmap sqlite schema (ensure -tags sqlite_fts5): %w", err)
+	}
+
+	var epoch string
+	err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'epoch'`).Scan(&epoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		var b [4]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return fmt.Errorf("generate jmap epoch: %w", err)
+		}
+		epoch = hex.EncodeToString(b[:])
+		if _, err := s.db.Exec(`INSERT INTO meta(key, value) VALUES('epoch', ?), ('schema_version', ?)`, epoch, schemaVersion); err != nil {
+			return fmt.Errorf("insert jmap meta: %w", err)
+		}
+	} else if err != nil {
+		return fmt.Errorf("read jmap epoch: %w", err)
+	}
+
+	s.epoch = epoch
+	return nil
+}
+
+// GetMeta reads a key from the meta table.
+func (s *Store) GetMeta(ctx context.Context, key string) (string, bool, error) {
+	var val string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM meta WHERE key = ?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return val, true, nil
+}
+
+// SetMeta writes a key to the meta table.
+func (s *Store) SetMeta(ctx context.Context, key, value string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		key, value,
+	)
+	return err
+}
+
+// State returns the current JMAP state token for dataType.
+func (s *Store) State(ctx context.Context, dataType string) (string, error) {
+	var seq int64
+	err := s.db.QueryRowContext(ctx, `SELECT seq FROM state_seq WHERE data_type = ?`, dataType).Scan(&seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return s.FormatState(0), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return s.FormatState(seq), nil
+}
+
+// BumpState advances the state sequence for dataType without recording an object id
+// (useful when Identity changes or full refreshes occur).
+func (s *Store) BumpState(ctx context.Context, dataType, objectID, action string) (string, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	seq, err := s.recordChangeTx(ctx, tx, dataType, objectID, action)
+	if err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return s.FormatState(seq), nil
+}
+
+func (s *Store) recordChangeTx(ctx context.Context, tx *sql.Tx, dataType, objectID, action string) (int64, error) {
+	var seq int64
+	err := tx.QueryRowContext(ctx, `SELECT seq FROM state_seq WHERE data_type = ?`, dataType).Scan(&seq)
+	if errors.Is(err, sql.ErrNoRows) {
+		seq = 0
+	} else if err != nil {
+		return 0, err
+	}
+
+	seq++
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO state_seq(data_type, seq) VALUES(?, ?) ON CONFLICT(data_type) DO UPDATE SET seq = excluded.seq`,
+		dataType, seq,
+	); err != nil {
+		return 0, err
+	}
+
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO change_log(data_type, seq, object_id, action) VALUES(?, ?, ?, ?)`,
+		dataType, seq, objectID, action,
+	); err != nil {
+		return 0, err
+	}
+
+	// Periodically prune very old log entries.
+	if seq%1000 == 0 && seq > maxRetainedChanges {
+		cutoff := seq - maxRetainedChanges
+		_, _ = tx.ExecContext(ctx, `DELETE FROM change_log WHERE data_type = ? AND seq <= ?`, dataType, cutoff)
+		_, _ = tx.ExecContext(ctx,
+			`INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+			"min_seq:"+dataType, strconv.FormatInt(cutoff, 10),
+		)
+	}
+
+	return seq, nil
+}
+
+// GetChanges implements RFC 8620 §5.2 /changes for any tracked JMAP dataType.
+func (s *Store) GetChanges(ctx context.Context, dataType, sinceState string, maxChanges int) (ChangePage, error) {
+	sinceSeq, ok := s.ParseState(sinceState)
+	if !ok {
+		return ChangePage{}, ErrCannotCalculateChanges
+	}
+
+	var curSeq int64
+	err := s.db.QueryRowContext(ctx, `SELECT seq FROM state_seq WHERE data_type = ?`, dataType).Scan(&curSeq)
+	if errors.Is(err, sql.ErrNoRows) {
+		curSeq = 0
+	} else if err != nil {
+		return ChangePage{}, err
+	}
+
+	if sinceSeq > curSeq {
+		return ChangePage{}, ErrCannotCalculateChanges
+	}
+
+	if minStr, found, err := s.GetMeta(ctx, "min_seq:"+dataType); err == nil && found {
+		if minSeq, parseErr := strconv.ParseInt(minStr, 10, 64); parseErr == nil && sinceSeq < minSeq {
+			return ChangePage{}, ErrCannotCalculateChanges
+		}
+	}
+
+	if sinceSeq == curSeq {
+		return ChangePage{
+			OldState:  sinceState,
+			NewState:  s.FormatState(curSeq),
+			Created:   []string{},
+			Updated:   []string{},
+			Destroyed: []string{},
+		}, nil
+	}
+
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT seq, object_id, action FROM change_log WHERE data_type = ? AND seq > ? ORDER BY seq ASC`,
+		dataType, sinceSeq,
+	)
+	if err != nil {
+		return ChangePage{}, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	// Track per-object net state in order of first appearance.
+	const (
+		actNone = iota
+		actCreated
+		actUpdated
+		actDestroyed
+	)
+	netState := make(map[string]int)
+	var order []string
+
+	lastSeq := sinceSeq
+	hasMore := false
+
+	for rows.Next() {
+		var (
+			seq    int64
+			objID  string
+			action string
+		)
+		if err := rows.Scan(&seq, &objID, &action); err != nil {
+			return ChangePage{}, err
+		}
+
+		// Check if adding a new distinct object would exceed maxChanges.
+		_, known := netState[objID]
+		if maxChanges > 0 && !known && len(netState) >= maxChanges {
+			hasMore = true
+			break
+		}
+
+		if !known {
+			order = append(order, objID)
+		}
+
+		prev := netState[objID]
+		switch action {
+		case "created":
+			switch prev {
+			case actDestroyed:
+				netState[objID] = actUpdated
+			case actNone:
+				netState[objID] = actCreated
+			}
+		case "updated":
+			switch prev {
+			case actNone, actDestroyed:
+				netState[objID] = actUpdated
+			case actCreated:
+				// created + updated stays created
+			}
+		case "destroyed":
+			switch prev {
+			case actCreated:
+				// created then destroyed within the same window cancels out
+				netState[objID] = actNone
+			default:
+				netState[objID] = actDestroyed
+			}
+		}
+		lastSeq = seq
+	}
+	if err := rows.Err(); err != nil {
+		return ChangePage{}, err
+	}
+
+	// Ensure state always advances if we hit maxChanges.
+	if hasMore && lastSeq == sinceSeq {
+		lastSeq = min(sinceSeq+1, curSeq)
+	}
+	if !hasMore {
+		lastSeq = curSeq
+	}
+
+	created := make([]string, 0)
+	updated := make([]string, 0)
+	destroyed := make([]string, 0)
+	for _, id := range order {
+		switch netState[id] {
+		case actCreated:
+			created = append(created, id)
+		case actUpdated:
+			updated = append(updated, id)
+		case actDestroyed:
+			destroyed = append(destroyed, id)
+		}
+	}
+
+	return ChangePage{
+		OldState:       sinceState,
+		NewState:       s.FormatState(lastSeq),
+		HasMoreChanges: hasMore,
+		Created:        created,
+		Updated:        updated,
+		Destroyed:      destroyed,
+	}, nil
+}
+
+const schemaSQL = `
+CREATE TABLE IF NOT EXISTS meta (
+	key   TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS state_seq (
+	data_type TEXT PRIMARY KEY,
+	seq       INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS change_log (
+	data_type TEXT NOT NULL,
+	seq       INTEGER NOT NULL,
+	object_id TEXT NOT NULL,
+	action    TEXT NOT NULL,
+	PRIMARY KEY (data_type, seq)
+);
+
+CREATE TABLE IF NOT EXISTS mailboxes (
+	id         TEXT PRIMARY KEY,
+	parent_id  TEXT NOT NULL DEFAULT '',
+	name       TEXT NOT NULL,
+	role       TEXT NOT NULL DEFAULT '',
+	label_type INTEGER NOT NULL,
+	color      TEXT NOT NULL DEFAULT '',
+	sort_order INTEGER NOT NULL DEFAULT 0,
+	deleted    INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS emails (
+	id                  TEXT PRIMARY KEY,
+	blob_id             TEXT NOT NULL,
+	thread_id           TEXT NOT NULL,
+	address_id          TEXT NOT NULL,
+	external_id         TEXT NOT NULL DEFAULT '',
+	subject             TEXT NOT NULL DEFAULT '',
+	sender_json         TEXT NOT NULL DEFAULT '',
+	from_json           TEXT NOT NULL DEFAULT '[]',
+	to_json             TEXT NOT NULL DEFAULT '[]',
+	cc_json             TEXT NOT NULL DEFAULT '[]',
+	bcc_json            TEXT NOT NULL DEFAULT '[]',
+	reply_to_json       TEXT NOT NULL DEFAULT '[]',
+	from_search         TEXT NOT NULL DEFAULT '',
+	to_search           TEXT NOT NULL DEFAULT '',
+	cc_search           TEXT NOT NULL DEFAULT '',
+	bcc_search          TEXT NOT NULL DEFAULT '',
+	flags               INTEGER NOT NULL DEFAULT 0,
+	unread              INTEGER NOT NULL DEFAULT 0,
+	starred             INTEGER NOT NULL DEFAULT 0,
+	is_draft            INTEGER NOT NULL DEFAULT 0,
+	is_replied          INTEGER NOT NULL DEFAULT 0,
+	is_forwarded        INTEGER NOT NULL DEFAULT 0,
+	received_at         INTEGER NOT NULL DEFAULT 0,
+	sent_at             INTEGER NOT NULL DEFAULT 0,
+	size                INTEGER NOT NULL DEFAULT 0,
+	has_attachment      INTEGER NOT NULL DEFAULT 0,
+	preview             TEXT NOT NULL DEFAULT '',
+	in_reply_to_json    TEXT NOT NULL DEFAULT '[]',
+	references_json     TEXT NOT NULL DEFAULT '[]',
+	raw_headers         TEXT NOT NULL DEFAULT '',
+	body_structure_json TEXT NOT NULL DEFAULT '',
+	body_plain          TEXT NOT NULL DEFAULT '',
+	body_html           TEXT NOT NULL DEFAULT '',
+	body_text           TEXT NOT NULL DEFAULT '',
+	body_hydrated       INTEGER NOT NULL DEFAULT 0,
+	hydrate_error       TEXT NOT NULL DEFAULT '',
+	deleted             INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_emails_received ON emails(deleted, received_at DESC, id);
+CREATE INDEX IF NOT EXISTS idx_emails_thread ON emails(deleted, thread_id, received_at ASC);
+CREATE INDEX IF NOT EXISTS idx_emails_external_id ON emails(deleted, external_id);
+CREATE INDEX IF NOT EXISTS idx_emails_unhydrated ON emails(deleted, body_hydrated, hydrate_error, received_at DESC);
+
+CREATE TABLE IF NOT EXISTS email_mailboxes (
+	email_id   TEXT NOT NULL,
+	mailbox_id TEXT NOT NULL,
+	PRIMARY KEY (email_id, mailbox_id)
+);
+CREATE INDEX IF NOT EXISTS idx_email_mailboxes_mbox ON email_mailboxes(mailbox_id, email_id);
+
+CREATE TABLE IF NOT EXISTS email_keywords (
+	email_id TEXT NOT NULL,
+	keyword  TEXT NOT NULL,
+	PRIMARY KEY (email_id, keyword)
+);
+CREATE INDEX IF NOT EXISTS idx_email_keywords_kw ON email_keywords(keyword, email_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS emails_fts USING fts5(
+	email_id UNINDEXED,
+	subject,
+	from_text,
+	to_text,
+	cc_text,
+	bcc_text,
+	body_text,
+	tokenize='unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS email_submissions (
+	id                   TEXT PRIMARY KEY,
+	identity_id          TEXT NOT NULL,
+	email_id             TEXT NOT NULL,
+	thread_id            TEXT NOT NULL,
+	envelope_json        TEXT NOT NULL DEFAULT '',
+	send_at              INTEGER NOT NULL,
+	undo_status          TEXT NOT NULL,
+	delivery_status_json TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_submissions_email ON email_submissions(email_id);
+`

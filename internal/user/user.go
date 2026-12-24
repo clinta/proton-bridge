@@ -32,6 +32,7 @@ import (
 	"github.com/ProtonMail/proton-bridge/v3/internal/events"
 	"github.com/ProtonMail/proton-bridge/v3/internal/safe"
 	"github.com/ProtonMail/proton-bridge/v3/internal/services/imapservice"
+	jmapservice "github.com/ProtonMail/proton-bridge/v3/internal/services/jmap"
 	"github.com/ProtonMail/proton-bridge/v3/internal/services/notifications"
 	"github.com/ProtonMail/proton-bridge/v3/internal/services/observability"
 	"github.com/ProtonMail/proton-bridge/v3/internal/services/orderedtasks"
@@ -86,6 +87,7 @@ type User struct {
 	identityService     *useridentity.Service
 	smtpService         *smtp.Service
 	imapService         *imapservice.Service
+	jmapService         *jmapservice.AccountService
 	telemetryService    *telemetryservice.Service
 	notificationService *notifications.Service
 
@@ -113,6 +115,7 @@ func New(
 	isNew bool,
 	notificationStore *notifications.Store,
 	featureFlagValueProvider unleash.FeatureFlagValueProvider,
+	jmapServer *jmapservice.Server,
 ) (*User, error) {
 	user, err := newImpl(
 		ctx,
@@ -133,6 +136,7 @@ func New(
 		isNew,
 		notificationStore,
 		featureFlagValueProvider,
+		jmapServer,
 	)
 	if err != nil {
 		// Cleanup any pending resources on error
@@ -166,6 +170,7 @@ func newImpl(
 	isNew bool,
 	notificationStore *notifications.Store,
 	featureFlagValueProvider unleash.FeatureFlagValueProvider,
+	jmapServer *jmapservice.Server,
 ) (*User, error) {
 	logrus.WithField("userID", apiUser.ID).Info("Creating new user")
 
@@ -297,6 +302,20 @@ func newImpl(
 
 	user.notificationService = notifications.NewService(user.id, user.eventService, user, notificationStore, featureFlagValueProvider, observabilityService)
 
+	if jmapServer != nil && jmapServer.Enabled() {
+		user.jmapService = jmapservice.NewAccountService(
+			apiUser.ID,
+			client,
+			identityState.Clone(),
+			encVault,
+			encVault,
+			user.eventService,
+			addressMode,
+			crashHandler,
+			jmapServer,
+		)
+	}
+
 	// When we receive an auth object, we update it in the vault.
 	// This will be used to authorize the user on the next run.
 	user.client.AddAuthHandler(func(auth proton.Auth) {
@@ -353,6 +372,13 @@ func newImpl(
 	// Start IMAP Service
 	if err := user.imapService.Start(ctx, user.serviceGroup, syncService, lastEventID); err != nil {
 		return user, fmt.Errorf("failed to start imap service: %w", err)
+	}
+
+	// Start JMAP Service (when enabled via PROTON_BRIDGE_JMAP_LISTEN)
+	if user.jmapService != nil {
+		if err := user.jmapService.Start(ctx, user.serviceGroup); err != nil {
+			return user, fmt.Errorf("failed to start jmap service: %w", err)
+		}
 	}
 
 	user.eventService.Resume()
@@ -460,6 +486,10 @@ func (user *User) SetAddressMode(ctx context.Context, mode vault.AddressMode) er
 		return fmt.Errorf("failed to imap address mode: %w", err)
 	}
 
+	if user.jmapService != nil {
+		user.jmapService.SetAddressMode(usertypes.VaultToAddressMode(mode))
+	}
+
 	return nil
 }
 
@@ -479,6 +509,12 @@ func (user *User) BadEventFeedbackResync(ctx context.Context) error {
 
 	if err := user.imapService.Resync(ctx); err != nil {
 		return fmt.Errorf("failed to resync imap service: %w", err)
+	}
+
+	if user.jmapService != nil {
+		if err := user.jmapService.Resync(ctx); err != nil {
+			user.log.WithError(err).Warn("Failed to resync JMAP service")
+		}
 	}
 
 	user.eventService.Resume()
@@ -646,6 +682,14 @@ func (user *User) Logout(ctx context.Context, withAPI, withData bool) error {
 	// Close imap service.
 	user.imapService.Close()
 
+	if user.jmapService != nil {
+		if withData {
+			user.jmapService.OnDelete()
+		} else {
+			user.jmapService.OnLogout()
+		}
+	}
+
 	if withAPI {
 		user.log.Debug("Logging out from API")
 
@@ -681,6 +725,11 @@ func (user *User) Close() {
 
 	// Close imap service.
 	user.imapService.Close()
+
+	// Close jmap service.
+	if user.jmapService != nil {
+		user.jmapService.Close()
+	}
 
 	// Close the user's API client.
 	user.client.Close()

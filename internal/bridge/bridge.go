@@ -47,6 +47,7 @@ import (
 	"github.com/ProtonMail/proton-bridge/v3/internal/safe"
 	"github.com/ProtonMail/proton-bridge/v3/internal/sentry"
 	"github.com/ProtonMail/proton-bridge/v3/internal/services/imapsmtpserver"
+	jmapservice "github.com/ProtonMail/proton-bridge/v3/internal/services/jmap"
 	"github.com/ProtonMail/proton-bridge/v3/internal/services/notifications"
 	"github.com/ProtonMail/proton-bridge/v3/internal/services/observability"
 	"github.com/ProtonMail/proton-bridge/v3/internal/services/syncservice"
@@ -144,6 +145,7 @@ type Bridge struct {
 	goUpdate func()
 
 	serverManager *imapsmtpserver.Service
+	jmapServer    *jmapservice.Server
 	syncService   *syncservice.Service
 
 	// unleashService is responsible for polling the feature flags and caching
@@ -346,6 +348,16 @@ func newBridge(
 		return nil, err
 	}
 
+	jmapDataDir, err := locator.ProvideJMAPDataPath()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get JMAP data path: %w", err)
+	}
+
+	bridge.jmapServer = jmapservice.NewServer(jmapservice.ConfigFromEnv(jmapDataDir), panicHandler)
+	if err := bridge.jmapServer.Start(context.Background(), bridge.tasks); err != nil {
+		return nil, fmt.Errorf("failed to start JMAP server: %w", err)
+	}
+
 	if heartbeatManager == nil {
 		bridge.heartbeat.init(bridge, bridge)
 	} else {
@@ -494,6 +506,11 @@ func (bridge *Bridge) GetErrors() []error {
 	return bridge.errors
 }
 
+// GetJMAPAddr returns the bound JMAP HTTP listener address, or empty if JMAP is disabled.
+func (bridge *Bridge) GetJMAPAddr() string {
+	return bridge.jmapServer.Addr()
+}
+
 func (bridge *Bridge) Close(ctx context.Context) {
 	logPkg.Info("Closing bridge")
 
@@ -502,6 +519,11 @@ func (bridge *Bridge) Close(ctx context.Context) {
 
 	// Stop heart beat before closing users.
 	bridge.heartbeat.stop()
+
+	// Drain in-flight JMAP HTTP requests and SSE streams before closing user stores.
+	if err := bridge.jmapServer.Close(ctx); err != nil {
+		logPkg.WithError(err).Error("Failed to close JMAP server")
+	}
 
 	// Close all users.
 	safe.Lock(func() {

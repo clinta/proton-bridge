@@ -268,6 +268,10 @@ func (l *Locations) getNotificationsCachePath() string {
 	return filepath.Join(l.userCache, "notifications")
 }
 
+func (l *Locations) getJMAPDataPath() string {
+	return filepath.Join(l.userData, "jmap")
+}
+
 func (l *Locations) getUnleashCachePath() string { return filepath.Join(l.userCache, "unleash_cache") }
 
 func (l *Locations) getUnleashStartupCachePath() string {
@@ -313,4 +317,14 @@ func (l *Locations) ProvideNotificationsCachePath() (string, error) {
 	}
 
 	return l.getNotificationsCachePath(), nil
+}
+
+// ProvideJMAPDataPath returns a rebuildable location for JMAP index and blob cache data.
+// It creates it if it doesn't already exist.
+func (l *Locations) ProvideJMAPDataPath() (string, error) {
+	if err := os.MkdirAll(l.getJMAPDataPath(), 0o700); err != nil {
+		return "", err
+	}
+
+	return l.getJMAPDataPath(), nil
 }
