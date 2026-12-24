@@ -438,9 +438,15 @@ func compileEmailFilter(raw json.RawMessage) (string, []any, error) {
 			}
 			name := strings.ToLower(strings.TrimSpace(hdr[0]))
 			if name == "message-id" && len(hdr) == 2 {
-				trimmed := strings.Trim(strings.TrimSpace(hdr[1]), "<>")
-				parts = append(parts, "(LOWER(e.external_id) = ? OR LOWER(e.raw_headers) LIKE ?)")
-				args = append(args, strings.ToLower(trimmed), "%message-id:%"+strings.ToLower(trimmed)+"%")
+				trimmed := strings.ToLower(strings.Trim(strings.TrimSpace(hdr[1]), "<>"))
+				// Match exact ExternalID (Proton's parsed Message-ID) or exact line-anchored Message-ID header,
+				// never crossing newlines into References / In-Reply-To headers.
+				parts = append(parts, `(LOWER(e.external_id) = ? OR LOWER(REPLACE(e.raw_headers, char(13), '')) LIKE ? OR LOWER(REPLACE(e.raw_headers, char(13), '')) LIKE ?)`)
+				args = append(args,
+					trimmed,
+					"message-id: <"+trimmed+">\n%",
+					"%\nmessage-id: <"+trimmed+">\n%",
+				)
 			} else if len(hdr) == 1 {
 				parts = append(parts, "(LOWER(e.raw_headers) LIKE ? OR LOWER(e.raw_headers) LIKE ?)")
 				args = append(args, name+":%", "%\n"+name+":%")

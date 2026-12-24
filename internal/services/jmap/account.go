@@ -79,8 +79,8 @@ type MailAPIClient interface {
 // packaging helpers while unit tests can inject a lightweight fake.
 type DraftSender interface {
 	CreateDraftFromRFC822(ctx context.Context, identity *useridentity.State, keyPass []byte, addrMode usertypes.AddressMode, authAddrID string, rawRFC822 []byte) (proton.Message, error)
-	SendExistingDraft(ctx context.Context, identity *useridentity.State, keyPass []byte, draftID, fromEmail string, envelopeTo []string, rawRFC822 []byte) (proton.Message, error)
-	SendRawMessage(ctx context.Context, identity *useridentity.State, keyPass []byte, addrMode usertypes.AddressMode, authAddrID, fromEmail string, envelopeTo []string, rawRFC822 []byte) (proton.Message, error)
+	SendExistingDraft(ctx context.Context, identity *useridentity.State, keyPass []byte, draftID, fromEmail string, envelopeTo []string, explicitEnvelope bool, rawRFC822 []byte) (proton.Message, error)
+	SendRawMessage(ctx context.Context, identity *useridentity.State, keyPass []byte, addrMode usertypes.AddressMode, authAddrID, fromEmail string, envelopeTo []string, explicitEnvelope bool, rawRFC822 []byte) (proton.Message, error)
 }
 
 type protonDraftSender struct {
@@ -92,12 +92,12 @@ func (p *protonDraftSender) CreateDraftFromRFC822(ctx context.Context, identity 
 	return bridgesmtp.CreateDraftFromRFC822(ctx, p.client, p.panicHandler, identity, keyPass, addrMode, authAddrID, rawRFC822)
 }
 
-func (p *protonDraftSender) SendExistingDraft(ctx context.Context, identity *useridentity.State, keyPass []byte, draftID, fromEmail string, envelopeTo []string, rawRFC822 []byte) (proton.Message, error) {
-	return bridgesmtp.SendExistingDraft(ctx, p.client, p.panicHandler, identity, keyPass, draftID, fromEmail, envelopeTo, rawRFC822)
+func (p *protonDraftSender) SendExistingDraft(ctx context.Context, identity *useridentity.State, keyPass []byte, draftID, fromEmail string, envelopeTo []string, explicitEnvelope bool, rawRFC822 []byte) (proton.Message, error) {
+	return bridgesmtp.SendExistingDraft(ctx, p.client, p.panicHandler, identity, keyPass, draftID, fromEmail, envelopeTo, explicitEnvelope, rawRFC822)
 }
 
-func (p *protonDraftSender) SendRawMessage(ctx context.Context, identity *useridentity.State, keyPass []byte, addrMode usertypes.AddressMode, authAddrID, fromEmail string, envelopeTo []string, rawRFC822 []byte) (proton.Message, error) {
-	return bridgesmtp.SendRawMessage(ctx, p.client, p.panicHandler, identity, keyPass, addrMode, authAddrID, fromEmail, envelopeTo, rawRFC822)
+func (p *protonDraftSender) SendRawMessage(ctx context.Context, identity *useridentity.State, keyPass []byte, addrMode usertypes.AddressMode, authAddrID, fromEmail string, envelopeTo []string, explicitEnvelope bool, rawRFC822 []byte) (proton.Message, error) {
+	return bridgesmtp.SendRawMessage(ctx, p.client, p.panicHandler, identity, keyPass, addrMode, authAddrID, fromEmail, envelopeTo, explicitEnvelope, rawRFC822)
 }
 
 type passiveMessage struct {
@@ -135,6 +135,8 @@ type AccountService struct {
 	hydrateGroup singleflight.Group
 	blobGroup    singleflight.Group
 	contactGroup singleflight.Group
+
+	submissionMu sync.Mutex
 
 	calKeysMu sync.RWMutex
 	calKeys   map[string]*UnlockedCalendarKeys
@@ -272,6 +274,12 @@ func (a *AccountService) Start(ctx context.Context, group *orderedtasks.OrderedC
 	})
 	a.hook.Attach(a.rawClient)
 
+	// Subscribe to Bridge's shared event service BEFORE user.eventService.Resume() runs so
+	// no Proton events arriving during startup or initialSync can ever be missed.
+	if a.eventService != nil {
+		a.eventService.Subscribe(a.subscription)
+	}
+
 	a.server.RegisterAccount(a)
 
 	group.Go(ctx, a.userID, "jmap-account", func(ctx context.Context) {
@@ -361,9 +369,50 @@ func (a *AccountService) run(ctx context.Context) {
 	a.log.Info("Starting JMAP account service")
 	defer a.log.Info("Exiting JMAP account service")
 
+	if a.eventService != nil {
+		defer a.eventService.Unsubscribe(a.subscription)
+	}
+
+	// While initialSync runs, continuously drain incoming userevents into a buffer so
+	// userevents never blocks and zero Proton events are missed across the initial snapshot.
+	var (
+		bufferedMu sync.Mutex
+		buffered   []proton.Event
+		stopBuf    = make(chan struct{})
+		bufDone    = make(chan struct{})
+	)
+	if a.eventService != nil {
+		go func() {
+			defer close(bufDone)
+			for {
+				select {
+				case <-stopBuf:
+					return
+				case <-ctx.Done():
+					return
+				case evt, ok := <-a.subscription.OnEventCh():
+					if !ok {
+						return
+					}
+					evt.Consume(func(event proton.Event) error {
+						bufferedMu.Lock()
+						buffered = append(buffered, event)
+						bufferedMu.Unlock()
+						return nil
+					})
+				}
+			}
+		}()
+	} else {
+		close(bufDone)
+	}
+
 	if err := a.initialSync(ctx); err != nil && ctx.Err() == nil {
 		a.log.WithError(err).Error("Initial JMAP metadata sync failed; will retry on events")
 	}
+	close(stopBuf)
+	<-bufDone
+
 	a.metaOnce.Do(func() { close(a.metaReady) })
 	a.wakeBackfill()
 
@@ -380,8 +429,16 @@ func (a *AccountService) run(ctx context.Context) {
 		MessageHandler: a,
 	}
 
-	a.eventService.Subscribe(a.subscription)
-	defer a.eventService.Unsubscribe(a.subscription)
+	// Replay any events captured during initialSync in exact arrival order.
+	for _, ev := range buffered {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := eventHandler.OnEvent(ctx, ev); err != nil {
+			a.log.WithError(err).Warn("Failed to replay buffered Proton event after initial sync")
+		}
+	}
+	buffered = nil
 
 	pruneTicker := time.NewTicker(1 * time.Hour)
 	defer pruneTicker.Stop()
@@ -436,12 +493,12 @@ func (a *AccountService) syncLabels(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("fetch proton labels: %w", err)
 	}
-	changed, state, err := a.store.SyncMailboxes(ctx, labels)
+	changedTypes, err := a.store.SyncMailboxes(ctx, labels)
 	if err != nil {
 		return err
 	}
-	if changed {
-		a.publishState(map[string]string{DataTypeMailbox: state})
+	if len(changedTypes) > 0 {
+		a.publishState(changedTypes)
 	}
 	return nil
 }
@@ -774,10 +831,7 @@ func (a *AccountService) HandleAddressEvents(ctx context.Context, evts []proton.
 }
 
 func (a *AccountService) HandleLabelEvents(ctx context.Context, evts []proton.LabelEvent) error {
-	var (
-		anyChanged bool
-		lastState  string
-	)
+	changedTypes := make(map[string]string)
 	for _, ev := range evts {
 		if ev.Label.Type == proton.LabelTypeContactGroup {
 			switch ev.Action {
@@ -795,23 +849,19 @@ func (a *AccountService) HandleLabelEvents(ctx context.Context, evts []proton.La
 				return err
 			}
 			if changed {
-				anyChanged = true
-				lastState = st
+				changedTypes[DataTypeMailbox] = st
 			}
 		case proton.EventDelete:
 			_ = a.store.DeleteContactGroup(ctx, ev.ID)
-			changed, st, err := a.store.DeleteMailbox(ctx, ev.ID)
+			ct, err := a.store.DeleteMailbox(ctx, ev.ID)
 			if err != nil {
 				return err
 			}
-			if changed {
-				anyChanged = true
-				lastState = st
-			}
+			maps.Copy(changedTypes, ct)
 		}
 	}
-	if anyChanged {
-		a.publishState(map[string]string{DataTypeMailbox: lastState})
+	if len(changedTypes) > 0 {
+		a.publishState(changedTypes)
 	}
 	return nil
 }

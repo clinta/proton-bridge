@@ -39,6 +39,7 @@ type ContactRecord struct {
 	ModifyTime     int64
 	Size           int64
 	Hydrated       bool
+	SignedVerified bool
 	CardJSON       string
 	SignedVCard    string
 	EncryptedVCard string
@@ -268,8 +269,8 @@ func (s *Store) UpsertContactFull(ctx context.Context, rec ContactRecord, photos
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO contacts(
 			id, uid, name, kind, emails_text, phones_text, org_text, card_text,
-			create_time, modify_time, size, hydrated, card_json, signed_vcard, encrypted_vcard, deleted
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, 0)
+			create_time, modify_time, size, hydrated, signed_verified, card_json, signed_vcard, encrypted_vcard, deleted
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 0)
 		ON CONFLICT(id) DO UPDATE SET
 			uid = excluded.uid,
 			name = excluded.name,
@@ -282,12 +283,13 @@ func (s *Store) UpsertContactFull(ctx context.Context, rec ContactRecord, photos
 			modify_time = excluded.modify_time,
 			size = excluded.size,
 			hydrated = 1,
+			signed_verified = excluded.signed_verified,
 			card_json = excluded.card_json,
 			signed_vcard = excluded.signed_vcard,
 			encrypted_vcard = excluded.encrypted_vcard,
 			deleted = 0`,
 		rec.ID, rec.UID, rec.Name, kind, rec.EmailsText, rec.PhonesText, rec.OrgText, rec.CardText,
-		rec.CreateTime, rec.ModifyTime, rec.Size, rec.CardJSON, rec.SignedVCard, rec.EncryptedVCard,
+		rec.CreateTime, rec.ModifyTime, rec.Size, boolToInt(rec.SignedVerified), rec.CardJSON, rec.SignedVCard, rec.EncryptedVCard,
 	); err != nil {
 		return false, "", err
 	}
@@ -456,7 +458,7 @@ func (s *Store) GetContacts(ctx context.Context, ids []string) ([]ContactRecord,
 	}
 
 	const cols = `id, uid, name, kind, emails_text, phones_text, org_text, card_text,
-		create_time, modify_time, size, hydrated, card_json, signed_vcard, encrypted_vcard`
+		create_time, modify_time, size, hydrated, signed_verified, card_json, signed_vcard, encrypted_vcard`
 
 	if ids == nil {
 		rows, err := s.db.QueryContext(ctx,
@@ -808,16 +810,18 @@ func scanContactRows(rows *sql.Rows) ([]ContactRecord, error) {
 		var (
 			c        ContactRecord
 			hydrated int
+			verified int
 		)
 		if err := rows.Scan(
 			&c.ID, &c.UID, &c.Name, &c.Kind,
 			&c.EmailsText, &c.PhonesText, &c.OrgText, &c.CardText,
-			&c.CreateTime, &c.ModifyTime, &c.Size, &hydrated,
+			&c.CreateTime, &c.ModifyTime, &c.Size, &hydrated, &verified,
 			&c.CardJSON, &c.SignedVCard, &c.EncryptedVCard,
 		); err != nil {
 			return nil, err
 		}
 		c.Hydrated = hydrated != 0
+		c.SignedVerified = verified != 0
 		res = append(res, c)
 	}
 	return res, rows.Err()

@@ -537,9 +537,22 @@ func (a *AccountService) handleContactCardSet(ctx context.Context, rawArgs json.
 		}
 
 		if !rec.Hydrated {
-			if hydrated, hErr := a.hydrateContact(ctx, id); hErr == nil {
-				rec = hydrated
+			hydrated, hErr := a.hydrateContact(ctx, id)
+			if hErr != nil {
+				notUpdated[rawID] = SetError{
+					Type:        "serverFail",
+					Description: fmt.Sprintf("cannot update contact before full vCard hydration succeeds: %v", hErr),
+				}
+				continue
 			}
+			rec = hydrated
+		}
+		if rec.SignedVCard != "" && !rec.SignedVerified {
+			notUpdated[rawID] = SetError{
+				Type:        "forbidden",
+				Description: "cannot edit contact with unverified Proton signature without risking untrusted key/settings re-signing",
+			}
+			continue
 		}
 
 		var cardMap map[string]any

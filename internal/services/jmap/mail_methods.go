@@ -18,8 +18,10 @@
 package jmap
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +35,7 @@ import (
 	"github.com/ProtonMail/gopenpgp/v2/crypto"
 	"github.com/ProtonMail/proton-bridge/v3/internal/services/jmap/store"
 	"github.com/bradenaw/juniper/stream"
+	"github.com/google/uuid"
 )
 
 func (a *AccountService) checkAccountID(accountID string) *MethodError {
@@ -383,6 +386,7 @@ func (a *AccountService) handleMailboxSet(ctx context.Context, rawArgs json.RawM
 	}
 
 	// Destroy folders/labels.
+	changedTypes := make(map[string]string)
 	for _, id := range args.Destroy {
 		id = resolveCreationID(id, createdIDs)
 		existing, _, _, err := a.store.GetMailboxes(ctx, []string{id}, true)
@@ -403,13 +407,18 @@ func (a *AccountService) handleMailboxSet(ctx context.Context, rawArgs json.RawM
 			notDestroyed[id] = SetError{Type: "serverFail", Description: err.Error()}
 			continue
 		}
-		_, _, _ = a.store.DeleteMailbox(ctx, id)
+		if ct, err := a.store.DeleteMailbox(ctx, id); err == nil {
+			maps.Copy(changedTypes, ct)
+		}
 		destroyed = append(destroyed, id)
 	}
 
 	newState, _ := a.store.State(ctx, DataTypeMailbox)
 	if newState != oldState {
-		a.publishState(map[string]string{DataTypeMailbox: newState})
+		changedTypes[DataTypeMailbox] = newState
+	}
+	if len(changedTypes) > 0 {
+		a.publishState(changedTypes)
 	}
 
 	return okInvocation("Mailbox/set", callID, map[string]any{
@@ -941,7 +950,7 @@ func (a *AccountService) executeEmailSet(
 
 	// 1. Create drafts from structured JSON.
 	for clientID, rawObj := range createMap {
-		rawRFC822, err := buildRFC822FromJMAPCreate(rawObj)
+		rawRFC822, err := a.buildRFC822FromJMAPCreate(ctx, rawObj)
 		if err != nil {
 			notCreated[clientID] = SetError{Type: "invalidProperties", Description: err.Error()}
 			continue
@@ -1442,21 +1451,27 @@ func (a *AccountService) indexCreatedProtonMessage(ctx context.Context, msg prot
 	return ct, rec
 }
 
-func buildRFC822FromJMAPCreate(rawObj json.RawMessage) ([]byte, error) {
+func (a *AccountService) buildRFC822FromJMAPCreate(ctx context.Context, rawObj json.RawMessage) ([]byte, error) {
 	var obj struct {
-		From       []store.EmailAddress `json:"from"`
-		To         []store.EmailAddress `json:"to"`
-		CC         []store.EmailAddress `json:"cc"`
-		BCC        []store.EmailAddress `json:"bcc"`
-		Subject    string               `json:"subject"`
-		InReplyTo  []string             `json:"inReplyTo"`
-		References []string             `json:"references"`
-		TextBody   []BodyPart           `json:"textBody"`
-		HTMLBody   []BodyPart           `json:"htmlBody"`
-		BodyValues map[string]BodyValue `json:"bodyValues"`
+		From          []store.EmailAddress `json:"from"`
+		To            []store.EmailAddress `json:"to"`
+		CC            []store.EmailAddress `json:"cc"`
+		BCC           []store.EmailAddress `json:"bcc"`
+		Subject       string               `json:"subject"`
+		InReplyTo     []string             `json:"inReplyTo"`
+		References    []string             `json:"references"`
+		TextBody      []BodyPart           `json:"textBody"`
+		HTMLBody      []BodyPart           `json:"htmlBody"`
+		Attachments   []BodyPart           `json:"attachments"`
+		BodyStructure json.RawMessage      `json:"bodyStructure"`
+		BodyValues    map[string]BodyValue `json:"bodyValues"`
 	}
 	if err := json.Unmarshal(rawObj, &obj); err != nil {
 		return nil, err
+	}
+
+	if len(obj.BodyStructure) > 0 && string(bytes.TrimSpace(obj.BodyStructure)) != "null" {
+		return nil, errors.New("custom bodyStructure creation is not supported; use textBody/htmlBody/attachments or Email/import")
 	}
 
 	var b strings.Builder
@@ -1465,14 +1480,14 @@ func buildRFC822FromJMAPCreate(rawObj json.RawMessage) ([]byte, error) {
 			return
 		}
 		b.WriteString(hdr + ": ")
-		for i, a := range addrs {
+		for i, addr := range addrs {
 			if i > 0 {
 				b.WriteString(", ")
 			}
-			if a.Name != "" {
-				fmt.Fprintf(&b, "%q <%s>", a.Name, a.Email)
+			if addr.Name != "" {
+				fmt.Fprintf(&b, "%q <%s>", addr.Name, addr.Email)
 			} else {
-				b.WriteString(a.Email)
+				b.WriteString(addr.Email)
 			}
 		}
 		b.WriteString("\r\n")
@@ -1495,24 +1510,80 @@ func buildRFC822FromJMAPCreate(rawObj json.RawMessage) ([]byte, error) {
 		fmt.Fprintf(&b, "References: %s\r\n", strings.Join(refs, " "))
 	}
 
-	var body, contentType string
+	var htmlBody, plainBody string
 	if len(obj.HTMLBody) > 0 {
 		if v, ok := obj.BodyValues[obj.HTMLBody[0].PartID]; ok {
-			body = v.Value
-			contentType = "text/html; charset=utf-8"
+			htmlBody = v.Value
 		}
 	}
-	if contentType == "" && len(obj.TextBody) > 0 {
+	if len(obj.TextBody) > 0 {
 		if v, ok := obj.BodyValues[obj.TextBody[0].PartID]; ok {
-			body = v.Value
-			contentType = "text/plain; charset=utf-8"
+			plainBody = v.Value
 		}
-	}
-	if contentType == "" {
-		contentType = "text/plain; charset=utf-8"
 	}
 
-	fmt.Fprintf(&b, "MIME-Version: 1.0\r\nContent-Type: %s\r\n\r\n%s", contentType, body)
+	b.WriteString("MIME-Version: 1.0\r\n")
+
+	if len(obj.Attachments) == 0 {
+		if htmlBody != "" {
+			fmt.Fprintf(&b, "Content-Type: text/html; charset=utf-8\r\n\r\n%s", htmlBody)
+		} else {
+			fmt.Fprintf(&b, "Content-Type: text/plain; charset=utf-8\r\n\r\n%s", plainBody)
+		}
+		return []byte(b.String()), nil
+	}
+
+	// Build multipart/mixed containing the primary body part plus all resolved attachment blobs.
+	boundary := "jmap-mixed-" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	fmt.Fprintf(&b, "Content-Type: multipart/mixed; boundary=%q\r\n\r\n", boundary)
+
+	// Body part.
+	fmt.Fprintf(&b, "--%s\r\n", boundary)
+	if htmlBody != "" {
+		fmt.Fprintf(&b, "Content-Type: text/html; charset=utf-8\r\n\r\n%s\r\n", htmlBody)
+	} else {
+		fmt.Fprintf(&b, "Content-Type: text/plain; charset=utf-8\r\n\r\n%s\r\n", plainBody)
+	}
+
+	// Attachment parts.
+	for i, att := range obj.Attachments {
+		if att.BlobID == "" {
+			return nil, fmt.Errorf("attachment %d missing blobId", i)
+		}
+		var rawName, rawDisp, rawCID string
+		if att.Name != nil {
+			rawName = *att.Name
+		}
+		if att.Disposition != nil {
+			rawDisp = *att.Disposition
+		}
+		if att.CID != nil {
+			rawCID = *att.CID
+		}
+		data, ct, err := a.DownloadBlob(ctx, att.BlobID)
+		if err != nil {
+			return nil, fmt.Errorf("attachment %q blob %q: %w", rawName, att.BlobID, err)
+		}
+		mimeType := cmp.Or(att.Type, ct, "application/octet-stream")
+		name := cmp.Or(rawName, fmt.Sprintf("attachment-%d", i+1))
+		disp := cmp.Or(rawDisp, "attachment")
+
+		fmt.Fprintf(&b, "--%s\r\n", boundary)
+		fmt.Fprintf(&b, "Content-Type: %s; name=%q\r\n", mimeType, name)
+		fmt.Fprintf(&b, "Content-Disposition: %s; filename=%q\r\n", disp, name)
+		if rawCID != "" {
+			fmt.Fprintf(&b, "Content-ID: <%s>\r\n", strings.Trim(rawCID, "<>"))
+		}
+		b.WriteString("Content-Transfer-Encoding: base64\r\n\r\n")
+		enc := base64.StdEncoding.EncodeToString(data)
+		for off := 0; off < len(enc); off += 76 {
+			end := min(off+76, len(enc))
+			b.WriteString(enc[off:end])
+			b.WriteString("\r\n")
+		}
+	}
+	fmt.Fprintf(&b, "--%s--\r\n", boundary)
+
 	return []byte(b.String()), nil
 }
 

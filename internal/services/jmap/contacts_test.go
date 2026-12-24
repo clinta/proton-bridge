@@ -40,14 +40,17 @@ import (
 )
 
 type fakeContactsAPI struct {
-	mu       sync.Mutex
-	nextID   int
-	contacts map[string]proton.Contact
+	mu          sync.Mutex
+	nextID      int
+	contacts    map[string]proton.Contact
+	failGetIDs  map[string]bool
+	updateCalls int
 }
 
 func newFakeContactsAPI() *fakeContactsAPI {
 	return &fakeContactsAPI{
-		contacts: make(map[string]proton.Contact),
+		contacts:   make(map[string]proton.Contact),
+		failGetIDs: make(map[string]bool),
 	}
 }
 
@@ -73,6 +76,9 @@ func (f *fakeContactsAPI) GetAllContacts(_ context.Context) ([]proton.Contact, e
 func (f *fakeContactsAPI) GetContact(_ context.Context, contactID string) (proton.Contact, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failGetIDs[contactID] {
+		return proton.Contact{}, errors.New("temporary fetch failure")
+	}
 	c, ok := f.contacts[contactID]
 	if !ok {
 		return proton.Contact{}, &proton.APIError{Status: http.StatusNotFound, Message: "not found"}
@@ -115,6 +121,7 @@ func (f *fakeContactsAPI) CreateContacts(_ context.Context, req proton.CreateCon
 func (f *fakeContactsAPI) UpdateContact(_ context.Context, contactID string, req proton.UpdateContactReq) (proton.Contact, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.updateCalls++
 
 	c, ok := f.contacts[contactID]
 	if !ok {
@@ -470,7 +477,7 @@ func TestJMAPContacts_SessionAddressBookAndCRUD(t *testing.T) {
 	require.NotContains(t, changesRes.Destroyed, graceID)
 
 	// 6. Verify raw /core/v4/events/* Contact delete event updates SQLite and publishes SSE!
-	sub, _ := srv.PushHub().subscribe(u.userID, map[string]struct{}{DataTypeContactCard: {}}, 0)
+	sub, _, _, _ := srv.PushHub().subscribe(u.userID, map[string]struct{}{DataTypeContactCard: {}}, 0)
 	defer srv.PushHub().unsubscribe(sub)
 
 	rawEv, err := json.Marshal([]map[string]any{{"ID": "c-ada", "Action": 0}})
@@ -478,7 +485,9 @@ func TestJMAPContacts_SessionAddressBookAndCRUD(t *testing.T) {
 	u.acct.handleRawContactEvents(ctx, rawEv, nil)
 
 	select {
-	case ev := <-sub.ch:
+	case <-sub.notifyCh:
+		ev, ok := srv.PushHub().drainPending(sub)
+		require.True(t, ok)
 		require.Contains(t, ev.changed, DataTypeContactCard)
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected SSE ContactCard state change from raw core event")
@@ -487,4 +496,78 @@ func TestJMAPContacts_SessionAddressBookAndCRUD(t *testing.T) {
 	_, found, err := u.acct.store.GetContact(ctx, "c-ada")
 	require.NoError(t, err)
 	require.False(t, found)
+}
+
+func TestJMAPContacts_AstraRegressions(t *testing.T) {
+	ctx := t.Context()
+	srv := NewServer(Config{ListenAddr: "127.0.0.1:0", DataDir: t.TempDir()}, async.NoopPanicHandler{})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	u := setupTestUser(t, srv, "user-contacts-reg", "alice@example.test", "Alice", "bridge-secret")
+	fakeContacts := newFakeContactsAPI()
+	u.acct.contactsClient = fakeContacts
+
+	callJMAP := func(calls [][]any) Response {
+		t.Helper()
+		resp, out := jmapPost(t, ts.URL+"/jmap/api", u.email, u.bridgePass, map[string]any{
+			"using":       []string{CapCore, CapContacts},
+			"methodCalls": calls,
+		})
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		return out
+	}
+
+	// #4a: Hydration failure on an unhydrated contact must refuse ContactCard/set update
+	// rather than overwriting private/encrypted cards with metadata-only data.
+	cFail := buildSignedAndEncryptedProtonContact(t, u.kr, "c-fail", "urn:uuid:fail-1", "Private Contact", "priv@example.test", "+1 555 0001", nil, nil)
+	fakeContacts.put(cFail)
+
+	// #10: Contact whose signed card carries an invalid/untrusted PGP signature must not be re-signed on edit.
+	otherKey, err := crypto.GenerateKey("Mallory", "mallory@evil.test", "x25519", 0)
+	require.NoError(t, err)
+	otherKR, err := crypto.NewKeyRing(otherKey)
+	require.NoError(t, err)
+	cBadSig := buildSignedAndEncryptedProtonContact(t, otherKR, "c-badsig", "urn:uuid:badsig-1", "Tampered Contact", "tamp@example.test", "+1 555 0002", nil, nil)
+	// Replace encrypted card with one encrypted for Alice (or keep only the tampered signed card) so decryption succeeds but signature fails verification against Alice's key!
+	signedOnly, ok := cBadSig.Cards.Get(proton.CardTypeSigned)
+	require.True(t, ok)
+	cBadSig.Cards = proton.Cards{signedOnly}
+	fakeContacts.put(cBadSig)
+
+	require.NoError(t, u.acct.syncContactsMetadata(ctx))
+
+	// Fail GetContact for c-fail and attempt edits on both contacts.
+	fakeContacts.mu.Lock()
+	fakeContacts.failGetIDs["c-fail"] = true
+	fakeContacts.mu.Unlock()
+
+	updResp := callJMAP([][]any{
+		{"ContactCard/set", map[string]any{
+			"accountId": u.userID,
+			"update": map[string]any{
+				"c-fail":   map[string]any{"name/full": "Should Not Overwrite"},
+				"c-badsig": map[string]any{"name/full": "Should Not ReSign"},
+			},
+		}, "u-reg"},
+	})
+	var updSet struct {
+		Updated    map[string]any      `json:"updated"`
+		NotUpdated map[string]SetError `json:"notUpdated"`
+	}
+	require.NoError(t, json.Unmarshal(updResp.MethodResponses[0].Args, &updSet))
+	require.Empty(t, updSet.Updated)
+	require.Equal(t, "serverFail", updSet.NotUpdated["c-fail"].Type)
+	require.Equal(t, "forbidden", updSet.NotUpdated["c-badsig"].Type)
+	require.Equal(t, 0, fakeContacts.updateCalls, "neither failed hydration nor unverified signed contact may be PUT to Proton")
+
+	// #4b: DecodeProtonContact must error on malformed vCard data instead of silently skipping it.
+	badCard := proton.Contact{
+		ContactMetadata: proton.ContactMetadata{ID: "c-badvc", Name: "Broken"},
+		ContactCards: proton.ContactCards{
+			Cards: proton.Cards{{Type: proton.CardTypeClear, Data: "NOT A VALID VCARD AT ALL"}},
+		},
+	}
+	_, _, err = DecodeProtonContact(badCard, nil, u.kr, nil)
+	require.Error(t, err)
 }

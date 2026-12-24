@@ -94,35 +94,7 @@ func (h *Hook) Attach(client *proton.Client) {
 	})
 
 	client.AddPreRequestHook(func(rc *resty.Client, r *resty.Request) error {
-		uid := r.Header.Get("x-pm-uid")
-		token := r.Token
-		if token == "" {
-			if after, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
-				token = after
-			}
-		}
-		h.authMu.Lock()
-		if uid != "" {
-			h.uid = uid
-		}
-		if token != "" {
-			h.accessToken = token
-		}
-		if rc != nil {
-			if rc.BaseURL != "" {
-				h.baseURL = rc.BaseURL
-			}
-			if hc := rc.GetClient(); hc != nil {
-				h.httpClient = hc
-			}
-			if av := rc.Header.Get("x-pm-appversion"); av != "" {
-				h.appVersion = av
-			}
-			if ua := rc.Header.Get("User-Agent"); ua != "" {
-				h.userAgent = ua
-			}
-		}
-		h.authMu.Unlock()
+		h.observePreRequest(rc, r)
 		return nil
 	})
 
@@ -133,6 +105,46 @@ func (h *Hook) Attach(client *proton.Client) {
 		h.observeResponse(r.Request.Method, r.Request.URL, r.Body())
 		return nil
 	})
+}
+
+func (h *Hook) observePreRequest(rc *resty.Client, r *resty.Request) {
+	uid := r.Header.Get("x-pm-uid")
+	token := r.Token
+	if token == "" {
+		if after, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+			token = after
+		}
+	}
+	h.authMu.Lock()
+	if uid != "" {
+		h.uid = uid
+	}
+	if token != "" {
+		h.accessToken = token
+	}
+	if av := r.Header.Get("x-pm-appversion"); av != "" {
+		h.appVersion = av
+	} else if rc != nil {
+		if av := rc.Header.Get("x-pm-appversion"); av != "" {
+			h.appVersion = av
+		}
+	}
+	if ua := r.Header.Get("User-Agent"); ua != "" {
+		h.userAgent = ua
+	} else if rc != nil {
+		if ua := rc.Header.Get("User-Agent"); ua != "" {
+			h.userAgent = ua
+		}
+	}
+	if rc != nil {
+		if rc.BaseURL != "" {
+			h.baseURL = rc.BaseURL
+		}
+		if hc := rc.GetClient(); hc != nil {
+			h.httpClient = hc
+		}
+	}
+	h.authMu.Unlock()
 }
 
 // AuthTokens returns the most recently observed Proton session UID and access token.

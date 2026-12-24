@@ -24,10 +24,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/mail"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -63,13 +66,18 @@ func (f fakeIdentityProvider) GetUser(context.Context) (proton.User, error)     
 func (f fakeIdentityProvider) GetAddresses(context.Context) ([]proton.Address, error) { return f.addrs, nil }
 
 type fakeMailClient struct {
-	mu           sync.Mutex
-	kr           *crypto.KeyRing
-	labels       []proton.Label
-	messages     map[string]proton.Message
-	attachments  map[string][]byte // encrypted data packet bytes
-	deletedIDs   []string
-	nextDraftSeq int
+	mu              sync.Mutex
+	kr              *crypto.KeyRing
+	labels          []proton.Label
+	messages        map[string]proton.Message
+	attachments     map[string][]byte // encrypted data packet bytes
+	deletedIDs      []string
+	nextDraftSeq    int
+	sendCount       int
+	lastEnvTo       []string
+	lastExplicitEnv bool
+	lastDraftRaw    []byte
+	sendDelay       time.Duration
 }
 
 func newFakeMailClient(t *testing.T, kr *crypto.KeyRing) *fakeMailClient {
@@ -327,6 +335,7 @@ func (f *fakeMailClient) CreateDraftFromRFC822(_ context.Context, identity *user
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.nextDraftSeq++
+	f.lastDraftRaw = slices.Clone(rawRFC822)
 	id := "draft-" + strings.Repeat("d", f.nextDraftSeq)
 
 	m, err := mail.ReadMessage(bytes.NewReader(rawRFC822))
@@ -366,13 +375,23 @@ func (f *fakeMailClient) CreateDraftFromRFC822(_ context.Context, identity *user
 	return msg, nil
 }
 
-func (f *fakeMailClient) SendExistingDraft(_ context.Context, _ *useridentity.State, _ []byte, draftID, _ string, _ []string, _ []byte) (proton.Message, error) {
+func (f *fakeMailClient) SendExistingDraft(_ context.Context, _ *useridentity.State, _ []byte, draftID, _ string, envTo []string, explicitEnvelope bool, _ []byte) (proton.Message, error) {
+	f.mu.Lock()
+	delay := f.sendDelay
+	f.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	msg, ok := f.messages[draftID]
 	if !ok {
 		return proton.Message{}, errors.New("draft not found")
 	}
+	f.sendCount++
+	f.lastEnvTo = slices.Clone(envTo)
+	f.lastExplicitEnv = explicitEnvelope
 	msg.Flags = proton.MessageFlagSent
 	msg.LabelIDs = []string{proton.SentLabel, proton.AllSentLabel, proton.AllMailLabel}
 	msg.Unread = false
@@ -380,12 +399,12 @@ func (f *fakeMailClient) SendExistingDraft(_ context.Context, _ *useridentity.St
 	return msg, nil
 }
 
-func (f *fakeMailClient) SendRawMessage(ctx context.Context, identity *useridentity.State, kp []byte, mode usertypes.AddressMode, authAddrID, fromEmail string, envTo []string, rawRFC822 []byte) (proton.Message, error) {
+func (f *fakeMailClient) SendRawMessage(ctx context.Context, identity *useridentity.State, kp []byte, mode usertypes.AddressMode, authAddrID, fromEmail string, envTo []string, explicitEnvelope bool, rawRFC822 []byte) (proton.Message, error) {
 	draft, err := f.CreateDraftFromRFC822(ctx, identity, kp, mode, authAddrID, rawRFC822)
 	if err != nil {
 		return proton.Message{}, err
 	}
-	return f.SendExistingDraft(ctx, identity, kp, draft.ID, fromEmail, envTo, rawRFC822)
+	return f.SendExistingDraft(ctx, identity, kp, draft.ID, fromEmail, envTo, explicitEnvelope, rawRFC822)
 }
 
 // --- Test harness ---
@@ -1077,4 +1096,284 @@ func TestMailboxCRUDMultipartMIMEAndEmptyStateProbes(t *testing.T) {
 	require.NoError(t, json.Unmarshal(resp.MethodResponses[5].Args, &mboxSet))
 	require.Contains(t, mboxSet.Created, "m1")
 	require.Equal(t, "forbidden", mboxSet.NotDestroyed[proton.InboxLabel].Type)
+}
+
+func TestJMAPMail_AstraRegressions(t *testing.T) {
+	ctx := t.Context()
+	srv := NewServer(Config{ListenAddr: "127.0.0.1:0", DataDir: t.TempDir()}, async.NoopPanicHandler{})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	u := setupTestUser(t, srv, "user-reg", "alice@example.test", "Alice", "bridge-secret")
+	require.NoError(t, u.acct.syncLabels(ctx))
+
+	callJMAP := func(calls [][]any) Response {
+		t.Helper()
+		resp, out := jmapPost(t, ts.URL+"/jmap/api", u.email, u.bridgePass, map[string]any{
+			"using":       []string{CapCore, CapMail, CapSubmission},
+			"methodCalls": calls,
+		})
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		return out
+	}
+
+	// #12: Structured Email/set create with attachment blob constructs multipart/mixed,
+	// and unsupported custom bodyStructure is rejected.
+	attPayload := []byte("quarterly report payload")
+	upReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/jmap/upload/"+u.userID, bytes.NewReader(attPayload))
+	require.NoError(t, err)
+	upReq.SetBasicAuth(u.email, u.bridgePass)
+	upReq.Header.Set("Content-Type", "text/plain")
+	upResp, err := http.DefaultClient.Do(upReq)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusCreated, upResp.StatusCode)
+	var upRes struct {
+		BlobID string `json:"blobId"`
+	}
+	require.NoError(t, json.NewDecoder(upResp.Body).Decode(&upRes))
+	_ = upResp.Body.Close()
+
+	crResp := callJMAP([][]any{
+		{"Email/set", map[string]any{
+			"accountId": u.userID,
+			"create": map[string]any{
+				"withAtt": map[string]any{
+					"mailboxIds": map[string]bool{proton.DraftsLabel: true},
+					"keywords":   map[string]bool{"$draft": true},
+					"from":       []map[string]any{{"email": u.email}},
+					"to":         []map[string]any{{"email": "bob@example.test"}},
+					"subject":    "Draft with attachment",
+					"textBody":   []map[string]any{{"partId": "1", "type": "text/plain"}},
+					"bodyValues": map[string]any{"1": map[string]any{"value": "See attached."}},
+					"attachments": []map[string]any{
+						{"blobId": upRes.BlobID, "name": "report.txt", "type": "text/plain"},
+					},
+				},
+				"badStruct": map[string]any{
+					"mailboxIds":    map[string]bool{proton.DraftsLabel: true},
+					"bodyStructure": map[string]any{"type": "multipart/related"},
+				},
+			},
+		}, "c-att"},
+	})
+	var crRes struct {
+		Created    map[string]map[string]any `json:"created"`
+		NotCreated map[string]SetError       `json:"notCreated"`
+	}
+	require.NoError(t, json.Unmarshal(crResp.MethodResponses[0].Args, &crRes))
+	require.Equal(t, "invalidProperties", crRes.NotCreated["badStruct"].Type)
+	draftID := crRes.Created["withAtt"]["id"].(string)
+	require.NotEmpty(t, draftID)
+
+	u.fake.mu.Lock()
+	rawCreated := string(u.fake.lastDraftRaw)
+	u.fake.mu.Unlock()
+	require.Contains(t, rawCreated, "multipart/mixed")
+	require.Contains(t, rawCreated, "report.txt")
+	require.Contains(t, rawCreated, base64.StdEncoding.EncodeToString(attPayload))
+
+	// #13: Offline draft metadata edit invalidates cached raw draft file and hydrated state.
+	require.NoError(t, u.acct.store.SaveDraftRaw(draftID, []byte("stale raw draft")))
+	_, hasRawBefore, err := u.acct.store.ReadDraftRaw(draftID)
+	require.NoError(t, err)
+	require.True(t, hasRawBefore)
+
+	updatedMeta := u.fake.messages[draftID].MessageMetadata
+	updatedMeta.Subject = "Edited on Proton webmail"
+	updatedMeta.Time += 60
+	_, err = u.acct.store.UpsertEmailMetadata(ctx, store.EmailFromProtonMetadata(updatedMeta, "conv-d1", nil), false)
+	require.NoError(t, err)
+	_, hasRawAfter, err := u.acct.store.ReadDraftRaw(draftID)
+	require.NoError(t, err)
+	require.False(t, hasRawAfter, "offline draft metadata change must invalidate cached raw draft")
+
+	// #2: Explicit submission envelope with empty rcptTo fails with noRecipients,
+	// and explicit subset passes explicitEnvelope=true with only that subset.
+	subState, err := u.acct.store.State(ctx, DataTypeEmailSubmission)
+	require.NoError(t, err)
+	emptyEnvResp := callJMAP([][]any{
+		{"EmailSubmission/set", map[string]any{
+			"accountId": u.userID,
+			"create": map[string]any{
+				"s-empty": map[string]any{
+					"emailId": draftID,
+					"envelope": map[string]any{
+						"mailFrom": map[string]any{"email": u.email},
+						"rcptTo":   []any{},
+					},
+				},
+			},
+		}, "sub-empty"},
+	})
+	var emptyEnvSet struct {
+		NotCreated map[string]SetError `json:"notCreated"`
+	}
+	require.NoError(t, json.Unmarshal(emptyEnvResp.MethodResponses[0].Args, &emptyEnvSet))
+	require.Equal(t, "noRecipients", emptyEnvSet.NotCreated["s-empty"].Type)
+
+	// #11: Two concurrent EmailSubmission/set calls with the same ifInState serialize cleanly:
+	// exactly one sends (with explicit subset envelope) and the other gets stateMismatch!
+	u.fake.mu.Lock()
+	u.fake.sendDelay = 60 * time.Millisecond
+	u.fake.mu.Unlock()
+
+	var wg sync.WaitGroup
+	results := make([]Response, 2)
+	for i := range 2 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			results[idx] = callJMAP([][]any{
+				{"EmailSubmission/set", map[string]any{
+					"accountId": u.userID,
+					"ifInState": subState,
+					"create": map[string]any{
+						fmt.Sprintf("sub-%d", idx): map[string]any{
+							"emailId": draftID,
+							"envelope": map[string]any{
+								"mailFrom": map[string]any{"email": u.email},
+								"rcptTo":   []map[string]any{{"email": "only-subset@example.test"}},
+							},
+						},
+					},
+				}, "sub-race"},
+			})
+		}(i)
+	}
+	wg.Wait()
+
+	u.fake.mu.Lock()
+	u.fake.sendDelay = 0
+	sendCount := u.fake.sendCount
+	lastExplicit := u.fake.lastExplicitEnv
+	lastEnvTo := slices.Clone(u.fake.lastEnvTo)
+	u.fake.mu.Unlock()
+
+	require.Equal(t, 1, sendCount, "concurrent ifInState submissions must send at most once")
+	require.True(t, lastExplicit)
+	require.Equal(t, []string{"only-subset@example.test"}, lastEnvTo)
+
+	var okCount, mismatchCount int
+	for _, r := range results {
+		switch r.MethodResponses[0].Name {
+		case "EmailSubmission/set":
+			okCount++
+		case "error":
+			var mErr MethodError
+			require.NoError(t, json.Unmarshal(r.MethodResponses[0].Args, &mErr))
+			if mErr.Type == "stateMismatch" {
+				mismatchCount++
+			}
+		}
+	}
+	require.Equal(t, 1, okCount)
+	require.Equal(t, 1, mismatchCount)
+
+	// #21: Message-ID header query must not match another email's References / In-Reply-To headers.
+	u.fake.addEncryptedMessage(t, proton.Message{
+		MessageMetadata: proton.MessageMetadata{
+			ID:         "msg-exact",
+			ExternalID: "target-id@example.test",
+			Subject:    "Original",
+			LabelIDs:   []string{proton.InboxLabel, proton.AllMailLabel},
+			Time:       time.Now().Unix(),
+		},
+		MIMEType: rfc822.TextPlain,
+		Header:   "Message-ID: <target-id@example.test>\r\nSubject: Original\r\n",
+	}, "original body", nil)
+	u.fake.addEncryptedMessage(t, proton.Message{
+		MessageMetadata: proton.MessageMetadata{
+			ID:         "msg-reply",
+			ExternalID: "reply-id@example.test",
+			Subject:    "Re: Original",
+			LabelIDs:   []string{proton.DraftsLabel, proton.AllMailLabel},
+			Time:       time.Now().Unix(),
+		},
+		MIMEType: rfc822.TextPlain,
+		Header:   "Message-ID: <reply-id@example.test>\r\nIn-Reply-To: <target-id@example.test>\r\nReferences: <target-id@example.test>\r\nSubject: Re: Original\r\n",
+	}, "reply body", nil)
+	_, err = u.acct.store.UpsertEmailMetadata(ctx, store.EmailFromProtonMetadata(u.fake.messages["msg-exact"].MessageMetadata, "conv-1", nil), false)
+	require.NoError(t, err)
+	require.NoError(t, u.acct.store.UpdateEmailBody(ctx, "msg-exact", store.HydratedBody{
+		ExternalID: "target-id@example.test",
+		RawHeaders: u.fake.messages["msg-exact"].Header,
+		Preview:    "original body",
+		BodyPlain:  "original body",
+		BodyText:   "original body",
+	}))
+	_, err = u.acct.store.UpsertEmailMetadata(ctx, store.EmailFromProtonMetadata(u.fake.messages["msg-reply"].MessageMetadata, "conv-1", nil), false)
+	require.NoError(t, err)
+	require.NoError(t, u.acct.store.UpdateEmailBody(ctx, "msg-reply", store.HydratedBody{
+		ExternalID: "reply-id@example.test",
+		RawHeaders: u.fake.messages["msg-reply"].Header,
+		Preview:    "reply body",
+		BodyPlain:  "reply body",
+		BodyText:   "reply body",
+	}))
+
+	qResp := callJMAP([][]any{
+		{"Email/query", map[string]any{
+			"accountId": u.userID,
+			"filter":    map[string]any{"header": []string{"Message-ID", "<target-id@example.test>"}},
+		}, "q-mid"},
+	})
+	var qRes struct {
+		IDs []string `json:"ids"`
+	}
+	require.NoError(t, json.Unmarshal(qResp.MethodResponses[0].Args, &qRes))
+	require.Equal(t, []string{"msg-exact"}, qRes.IDs)
+
+	// #20: Destroying a custom mailbox removes membership AND advances Email state.
+	_, err = u.acct.store.UpsertEmailMetadata(ctx, store.EmailFromProtonMetadata(proton.MessageMetadata{
+		ID:       "msg-in-work",
+		Subject:  "Work item",
+		LabelIDs: []string{"folder-work", proton.AllMailLabel},
+		Time:     time.Now().Unix(),
+	}, "conv-work", nil), false)
+	require.NoError(t, err)
+	emailStateBeforeMboxDel, err := u.acct.store.State(ctx, DataTypeEmail)
+	require.NoError(t, err)
+
+	delMboxResp := callJMAP([][]any{
+		{"Mailbox/set", map[string]any{
+			"accountId":             u.userID,
+			"destroy":               []string{"folder-work"},
+			"onDestroyRemoveEmails": true,
+		}, "m-del"},
+		{"Email/changes", map[string]any{
+			"accountId":  u.userID,
+			"sinceState": emailStateBeforeMboxDel,
+		}, "e-ch"},
+	})
+	var eCh struct {
+		Updated []string `json:"updated"`
+	}
+	require.NoError(t, json.Unmarshal(delMboxResp.MethodResponses[1].Args, &eCh))
+	require.Contains(t, eCh.Updated, "msg-in-work")
+
+	// #19: SSE PushHub coalesces bursts per DataType without losing ContactCard changes,
+	// and reports replayOverflow when lastEventID falls off the ring buffer.
+	hub := NewPushHub()
+	sub, _, _, _ := hub.subscribe("acc-1", nil, 0)
+	defer hub.unsubscribe(sub)
+	hub.Publish("acc-1", map[string]string{DataTypeContactCard: "c-1"})
+	for i := range pushRingSize + 20 {
+		hub.Publish("acc-1", map[string]string{DataTypeEmail: fmt.Sprintf("e-%d", i)})
+	}
+	evt, ok := hub.drainPending(sub)
+	require.True(t, ok)
+	require.Equal(t, "c-1", evt.changed[DataTypeContactCard], "ContactCard change must not be dropped during mail burst")
+	require.Equal(t, fmt.Sprintf("e-%d", pushRingSize+19), evt.changed[DataTypeEmail])
+
+	subLate, _, overflow, _ := hub.subscribe("acc-1", nil, 1)
+	defer hub.unsubscribe(subLate)
+	require.True(t, overflow)
+
+	// #18: Server.DeleteUserData removes on-disk JMAP cache even for disconnected users.
+	ghostDir := filepath.Join(srv.cfg.DataDir, "disconnected-ghost")
+	require.NoError(t, os.MkdirAll(ghostDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(ghostDir, "jmap.sqlite"), []byte("cached"), 0o600))
+	require.NoError(t, srv.DeleteUserData("disconnected-ghost"))
+	_, statErr := os.Stat(ghostDir)
+	require.True(t, os.IsNotExist(statErr))
 }

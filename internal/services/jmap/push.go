@@ -18,6 +18,7 @@
 package jmap
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -30,10 +31,9 @@ import (
 )
 
 const (
-	pushRingSize      = 256
-	pushMinPingSec    = 30
-	pushMaxPingSec    = 300
-	pushSubscriberBuf = 32
+	pushRingSize   = 256
+	pushMinPingSec = 30
+	pushMaxPingSec = 300
 )
 
 type pushEvent struct {
@@ -45,10 +45,14 @@ type pushEvent struct {
 type pushSubscriber struct {
 	accountID string
 	types     map[string]struct{} // nil means wildcard (*)
-	ch        chan pushEvent
+	notifyCh  chan struct{}
+	pendingID uint64
+	pending   map[string]string
 }
 
 // PushHub manages RFC 8620 §7.3 EventSource (SSE) subscriptions per user account.
+// Events for each subscriber are coalesced per DataType so high-volume bursts (e.g. mail backfill)
+// never drop state changes for other data types (e.g. ContactCard or CalendarEvent).
 type PushHub struct {
 	mu          sync.Mutex
 	nextID      uint64
@@ -95,47 +99,71 @@ func (h *PushHub) Publish(accountID string, changed map[string]string) {
 		if len(filtered) == 0 {
 			continue
 		}
+		if sub.pending == nil {
+			sub.pending = make(map[string]string, len(filtered))
+		}
+		maps.Copy(sub.pending, filtered)
+		sub.pendingID = evt.id
 		select {
-		case sub.ch <- pushEvent{id: evt.id, accountID: accountID, changed: filtered}:
+		case sub.notifyCh <- struct{}{}:
 		default:
-			// Subscriber is lagged; coalesce by dropping oldest and sending newest.
-			select {
-			case <-sub.ch:
-			default:
-			}
-			select {
-			case sub.ch <- pushEvent{id: evt.id, accountID: accountID, changed: filtered}:
-			default:
-			}
 		}
 	}
 }
 
-// subscribe registers a listener and returns any buffered events strictly newer than lastEventID.
-func (h *PushHub) subscribe(accountID string, types map[string]struct{}, lastEventID uint64) (*pushSubscriber, []pushEvent) {
+// drainPending atomically pops the coalesced pending state changes for sub.
+func (h *PushHub) drainPending(sub *pushSubscriber) (pushEvent, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if len(sub.pending) == 0 {
+		return pushEvent{}, false
+	}
+	evt := pushEvent{
+		id:        sub.pendingID,
+		accountID: sub.accountID,
+		changed:   sub.pending,
+	}
+	sub.pending = nil
+	return evt, true
+}
+
+// subscribe registers a listener, returning missed events strictly newer than lastEventID
+// and a boolean indicating whether replay history overflowed (requiring a current-state snapshot).
+func (h *PushHub) subscribe(accountID string, types map[string]struct{}, lastEventID uint64) (*pushSubscriber, []pushEvent, bool, uint64) {
 	sub := &pushSubscriber{
 		accountID: accountID,
 		types:     types,
-		ch:        make(chan pushEvent, pushSubscriberBuf),
+		notifyCh:  make(chan struct{}, 1),
 	}
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	var missed []pushEvent
+	var (
+		missed         []pushEvent
+		replayOverflow bool
+		curID          = h.nextID
+	)
 	if lastEventID > 0 {
-		for _, evt := range h.ring {
-			if evt.accountID != accountID || evt.id <= lastEventID {
-				continue
-			}
-			if filtered := filterPushChanged(evt.changed, types); len(filtered) > 0 {
-				missed = append(missed, pushEvent{id: evt.id, accountID: accountID, changed: filtered})
+		if len(h.ring) > 0 && lastEventID < h.ring[0].id-1 {
+			replayOverflow = true
+		} else if len(h.ring) == 0 && curID > lastEventID {
+			replayOverflow = true
+		} else {
+			for _, evt := range h.ring {
+				if evt.accountID != accountID || evt.id <= lastEventID {
+					continue
+				}
+				if filtered := filterPushChanged(evt.changed, types); len(filtered) > 0 {
+					missed = append(missed, pushEvent{id: evt.id, accountID: accountID, changed: filtered})
+				}
 			}
 		}
 	}
 
 	h.subscribers[sub] = struct{}{}
-	return sub, missed
+	return sub, missed, replayOverflow, curID
 }
 
 func (h *PushHub) unsubscribe(sub *pushSubscriber) {
@@ -190,6 +218,24 @@ func parseEventSourcePing(raw string) int {
 	return min(max(n, pushMinPingSec), pushMaxPingSec)
 }
 
+func (a *AccountService) currentStateSnapshot(ctx context.Context, types map[string]struct{}) map[string]string {
+	if a == nil || a.store == nil {
+		return nil
+	}
+	out := make(map[string]string)
+	for _, dt := range knownDataTypes() {
+		if types != nil {
+			if _, ok := types[dt]; !ok {
+				continue
+			}
+		}
+		if st, err := a.store.State(ctx, dt); err == nil && st != "" {
+			out[dt] = st
+		}
+	}
+	return out
+}
+
 func (s *Server) handleEventSource(w http.ResponseWriter, r *http.Request, acct *AccountService) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -239,11 +285,21 @@ func (s *Server) handleEventSource(w http.ResponseWriter, r *http.Request, acct 
 		return nil
 	}
 
-	sub, missed := s.pushHub.subscribe(acct.AccountID(), types, lastEventID)
+	ctx := r.Context()
+	sub, missed, replayOverflow, curID := s.pushHub.subscribe(acct.AccountID(), types, lastEventID)
 	defer s.pushHub.unsubscribe(sub)
 
-	// Flush initial missed events merged into one state change if Last-Event-ID was supplied.
-	if len(missed) > 0 {
+	if replayOverflow {
+		// Ring buffer overflowed past Last-Event-ID: send a fresh snapshot of all subscribed data types.
+		if snap := acct.currentStateSnapshot(ctx, types); len(snap) > 0 {
+			if err := writeState(pushEvent{id: max(curID, lastEventID), accountID: acct.AccountID(), changed: snap}); err != nil {
+				return
+			}
+			if closeAfterState {
+				return
+			}
+		}
+	} else if len(missed) > 0 {
 		merged := make(map[string]string)
 		var maxID uint64
 		for _, m := range missed {
@@ -260,7 +316,6 @@ func (s *Server) handleEventSource(w http.ResponseWriter, r *http.Request, acct 
 
 	var pingCh <-chan time.Time
 	if pingSec > 0 {
-		// Emit an immediate ping so reverse proxies and clients immediately confirm live streaming.
 		if err := writePing(pingSec); err != nil {
 			return
 		}
@@ -268,14 +323,12 @@ func (s *Server) handleEventSource(w http.ResponseWriter, r *http.Request, acct 
 		defer ticker.Stop()
 		pingCh = ticker.C
 	} else {
-		// Flush headers immediately even when ping=0.
 		if _, err := fmt.Fprint(w, ": connected\n\n"); err != nil {
 			return
 		}
 		flusher.Flush()
 	}
 
-	ctx := r.Context()
 	for {
 		select {
 		case <-ctx.Done():
@@ -286,7 +339,11 @@ func (s *Server) handleEventSource(w http.ResponseWriter, r *http.Request, acct 
 			if err := writePing(pingSec); err != nil {
 				return
 			}
-		case evt := <-sub.ch:
+		case <-sub.notifyCh:
+			evt, ok := s.pushHub.drainPending(sub)
+			if !ok {
+				continue
+			}
 			if err := writeState(evt); err != nil {
 				return
 			}
@@ -297,7 +354,7 @@ func (s *Server) handleEventSource(w http.ResponseWriter, r *http.Request, acct 
 	}
 }
 
-// knownDataTypes returns the canonical list of Phase 1 JMAP data types.
+// knownDataTypes returns the canonical list of all JMAP data types served by Bridge.
 func knownDataTypes() []string {
 	return slices.Clone([]string{
 		DataTypeMailbox,
@@ -305,5 +362,10 @@ func knownDataTypes() []string {
 		DataTypeThread,
 		DataTypeIdentity,
 		DataTypeEmailSubmission,
+		DataTypeAddressBook,
+		DataTypeContactCard,
+		DataTypeCalendar,
+		DataTypeCalendarEvent,
+		DataTypeParticipantIdentity,
 	})
 }

@@ -464,14 +464,18 @@ func DecodeProtonCalendarEvent(
 
 	// RecurrenceID (for single-edit child events)
 	var recIDLocal string
+	recIDUnix := ev.RecurrenceID
 	if p, ok := firstProp["RECURRENCE-ID"]; ok {
-		l, tz, _, _ := parseICalDateTime(p)
+		l, tz, recUTC, _ := parseICalDateTime(p)
 		recIDLocal = l
 		if recIDLocal != "" {
 			eventMap["recurrenceId"] = recIDLocal
 			if tz != "" && !fullDay {
 				eventMap["recurrenceIdTimeZone"] = canonicalTZName(tz)
 			}
+		}
+		if recIDUnix == nil && !recUTC.IsZero() {
+			recIDUnix = new(recUTC.Unix())
 		}
 	} else if ev.RecurrenceID != nil {
 		recUTC := time.Unix(*ev.RecurrenceID, 0).UTC()
@@ -649,7 +653,7 @@ func DecodeProtonCalendarEvent(
 		CalendarID:        ev.CalendarID,
 		UID:               uid,
 		SharedEventID:     ev.SharedEventID,
-		RecurrenceID:      ev.RecurrenceID,
+		RecurrenceID:      recIDUnix,
 		RecurrenceIDLocal: recIDLocal,
 		IsOrganizer:       ev.IsOrganizer != 0 || len(attendees) == 0,
 		Permissions:       ev.Permissions,
@@ -712,11 +716,72 @@ func FoldOverridesIntoEvent(master map[string]any, children []store.CalendarEven
 				patch[k] = v
 			}
 		}
+		for k := range master {
+			if _, skip := skipKeys[k]; skip || k == "start" {
+				continue
+			}
+			if _, existsInChild := childMap[k]; !existsInChild {
+				patch[k] = nil
+			}
+		}
 		overrides[child.RecurrenceIDLocal] = patch
 	}
 	if len(overrides) > 0 {
 		master["recurrenceOverrides"] = overrides
 	}
+}
+
+// BuildOverrideChildEvents materializes every non-excluded entry in masterMap["recurrenceOverrides"]
+// into a complete child JSCalendar event map (with recurrenceId, recurrenceIdTimeZone, and patch applied)
+// ready to be synced to Proton as a detached RECURRENCE-ID child event.
+func BuildOverrideChildEvents(masterMap map[string]any) (map[string]map[string]any, error) {
+	overrides := mapField(masterMap, "recurrenceOverrides")
+	if len(overrides) == 0 {
+		return nil, nil
+	}
+
+	out := make(map[string]map[string]any)
+	masterBytes, err := json.Marshal(masterMap)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, occKey := range sortedKeys(overrides) {
+		patch := asMap(overrides[occKey])
+		if patch == nil {
+			continue
+		}
+		if excl, _ := patch["excluded"].(bool); excl {
+			continue
+		}
+
+		var child map[string]any
+		if err := json.Unmarshal(masterBytes, &child); err != nil {
+			return nil, err
+		}
+		delete(child, "id")
+		delete(child, "recurrenceRule")
+		delete(child, "recurrenceRules")
+		delete(child, "recurrenceOverrides")
+		delete(child, "excluded")
+		delete(child, "utcStart")
+		delete(child, "utcEnd")
+
+		child["start"] = occKey
+		child["recurrenceId"] = occKey
+		if tz := stringField(masterMap, "timeZone"); tz != "" {
+			child["recurrenceIdTimeZone"] = tz
+		}
+
+		if len(patch) > 0 {
+			if err := ApplyJSONPatchObject(child, patch); err != nil {
+				return nil, fmt.Errorf("invalid recurrenceOverride patch for %q: %w", occKey, err)
+			}
+		}
+		delete(child, "excluded")
+		out[occKey] = child
+	}
+	return out, nil
 }
 
 // --- JSCalendar 2.0 -> Proton Split VEVENT Parts ---
@@ -761,7 +826,10 @@ func JSCalendarToProtonParts(eventMap map[string]any, defaultOrganizerEmail stri
 
 	if recID := stringField(eventMap, "recurrenceId"); recID != "" {
 		recTZ := cmp.Or(canonicalTZName(stringField(eventMap, "recurrenceIdTimeZone")), tzName)
-		recT, _ := parseJSCalLocalDateTime(recID, recTZ, fullDay)
+		recT, recErr := parseJSCalLocalDateTime(recID, recTZ, fullDay)
+		if recErr != nil {
+			return ProtonEventPlainParts{}, fmt.Errorf("invalid recurrenceId %q: %w", recID, recErr)
+		}
 		sharedSignedLines = append(sharedSignedLines, formatICalDateTimeLine("RECURRENCE-ID", recID, recT, recTZ, fullDay))
 	}
 

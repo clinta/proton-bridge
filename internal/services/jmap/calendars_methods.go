@@ -26,7 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"slices"
+	"net/http"
 	"strings"
 	"time"
 
@@ -57,66 +57,21 @@ func (a *AccountService) handleParticipantIdentityGet(ctx context.Context, rawAr
 		return nil, newMethodError("serverFail", err.Error())
 	}
 
-	a.identityMu.RLock()
-	addrs := slices.Clone(a.identity.AddressesSorted)
-	primaryAddr, _ := a.identity.GetPrimaryAddr()
-	a.identityMu.RUnlock()
-
-	byID := make(map[string]proton.Address, len(addrs))
-	var active []proton.Address
-	for _, addr := range addrs {
-		if addr.Status != proton.AddressStatusEnabled || !bool(addr.Receive) {
-			continue
-		}
-		byID[addr.ID] = addr
-		active = append(active, addr)
-	}
-
-	list := make([]map[string]any, 0, len(active))
-	notFound := make([]string, 0)
-
-	if args.IDs == nil {
-		for _, addr := range active {
-			list = append(list, projectParticipantIdentity(addr, addr.ID == primaryAddr.ID, args.Properties))
-		}
-	} else {
-		for _, id := range args.IDs {
-			if addr, ok := byID[id]; ok {
-				list = append(list, projectParticipantIdentity(addr, addr.ID == primaryAddr.ID, args.Properties))
-			} else {
-				notFound = append(notFound, id)
-			}
-		}
+	// Server-side iTIP/iMIP scheduling (sendSchedulingMessages) is not implemented yet.
+	// Returning an empty ParticipantIdentity list tells clients like Flectar Mail that
+	// auto-scheduling is unavailable so they send invite/update/reply iMIP emails via JMAP Mail
+	// instead of silently dropping invitations.
+	notFound := make([]string, 0, len(args.IDs))
+	if args.IDs != nil {
+		notFound = append(notFound, args.IDs...)
 	}
 
 	return okInvocation("ParticipantIdentity/get", callID, map[string]any{
 		"accountId": a.userID,
 		"state":     state,
-		"list":      list,
+		"list":      []any{},
 		"notFound":  notFound,
 	})
-}
-
-func projectParticipantIdentity(addr proton.Address, isDefault bool, props []string) map[string]any {
-	mailto := "mailto:" + addr.Email
-	full := map[string]any{
-		"id":              addr.ID,
-		"name":            cmp.Or(addr.DisplayName, addr.Email),
-		"calendarAddress": mailto,
-		"sendTo":          map[string]string{"imip": mailto},
-		"isDefault":       isDefault,
-	}
-	if props == nil {
-		return full
-	}
-	out := make(map[string]any, len(props)+1)
-	out["id"] = addr.ID
-	for _, p := range props {
-		if v, ok := full[p]; ok {
-			out[p] = v
-		}
-	}
-	return out
 }
 
 func (a *AccountService) handleParticipantIdentityChanges(ctx context.Context, rawArgs json.RawMessage, callID string) ([]Invocation, *MethodError) {
@@ -221,13 +176,10 @@ func projectCalendar(c store.CalendarRecord, props []string) map[string]any {
 		"myRights": map[string]bool{
 			"mayReadFreeBusy":  true,
 			"mayReadItems":     true,
-			"mayAddItems":      mayWrite,
+			"mayWriteOwn":      mayWrite,
+			"mayWriteAll":      mayWrite,
 			"mayUpdatePrivate": mayUpdatePrivate,
 			"mayRSVP":          mayUpdatePrivate,
-			"mayUpdateOwn":     mayWrite,
-			"mayUpdateAll":     mayWrite,
-			"mayRemoveOwn":     mayWrite,
-			"mayRemoveAll":     mayWrite,
 			"mayAdmin":         calendarMayAdmin(c),
 			"mayDelete":        calendarMayDelete(c),
 		},
@@ -532,6 +484,27 @@ func (a *AccountService) handleCalendarSet(ctx context.Context, rawArgs json.Raw
 			notDestroyed[rawID] = SetError{Type: "forbidden", Description: "cannot delete this calendar"}
 			continue
 		}
+		if !args.OnDestroyRemoveEvents {
+			count, err := a.store.CountCalendarEvents(ctx, id)
+			if err != nil {
+				notDestroyed[rawID] = SetError{Type: "serverFail", Description: err.Error()}
+				continue
+			}
+			if count > 0 {
+				notDestroyed[rawID] = SetError{Type: "calendarHasEvent", Description: "calendar contains events and onDestroyRemoveEvents is false"}
+				continue
+			}
+			// Authoritatively verify against Proton so unsynced calendars cannot be wiped accidentally.
+			remoteEvs, err := a.calClient.ListCalendarEvents(ctx, id)
+			if err != nil {
+				notDestroyed[rawID] = SetError{Type: "serverFail", Description: err.Error()}
+				continue
+			}
+			if len(remoteEvs) > 0 {
+				notDestroyed[rawID] = SetError{Type: "calendarHasEvent", Description: "calendar contains events and onDestroyRemoveEvents is false"}
+				continue
+			}
+		}
 		if err := a.calClient.DeleteCalendar(ctx, id, cal.CalType); err != nil {
 			notDestroyed[rawID] = SetError{Type: "serverFail", Description: err.Error()}
 			continue
@@ -735,6 +708,9 @@ func (a *AccountService) handleCalendarEventSet(ctx context.Context, rawArgs jso
 	if mErr := a.checkAccountID(args.AccountID); mErr != nil {
 		return nil, mErr
 	}
+	if args.SendSchedulingMessages {
+		return nil, newMethodError("forbidden", "server-side calendar scheduling is not supported; retry with sendSchedulingMessages: false")
+	}
 
 	oldState, err := a.store.State(ctx, DataTypeCalendarEvent)
 	if err != nil {
@@ -784,6 +760,24 @@ func (a *AccountService) handleCalendarEventSet(ctx context.Context, rawArgs jso
 			evMap["uid"] = uid
 		}
 
+		overrideChildren, oErr := BuildOverrideChildEvents(evMap)
+		if oErr != nil {
+			notCreated[clientID] = SetError{Type: "invalidProperties", Properties: []string{"recurrenceOverrides"}, Description: oErr.Error()}
+			continue
+		}
+		defaultOrg := cmp.Or(cal.Email, a.PrimaryEmail())
+		var childValErr error
+		for _, occKey := range sortedKeys(overrideChildren) {
+			if _, err := JSCalendarToProtonParts(overrideChildren[occKey], defaultOrg); err != nil {
+				childValErr = err
+				break
+			}
+		}
+		if childValErr != nil {
+			notCreated[clientID] = SetError{Type: "invalidProperties", Properties: []string{"recurrenceOverrides"}, Description: childValErr.Error()}
+			continue
+		}
+
 		createdEv, setErr := a.pushNewProtonEvent(ctx, cal, evMap)
 		if setErr != nil {
 			notCreated[clientID] = *setErr
@@ -794,6 +788,12 @@ func (a *AccountService) handleCalendarEventSet(ctx context.Context, rawArgs jso
 		if err != nil {
 			notCreated[clientID] = SetError{Type: "serverFail", Description: err.Error()}
 			continue
+		}
+		if len(overrideChildren) > 0 {
+			if setErr := a.syncRecurrenceOverrideChildren(ctx, cal, rec.UID, overrideChildren); setErr != nil {
+				notCreated[clientID] = *setErr
+				continue
+			}
 		}
 		if st, sErr := a.store.State(ctx, DataTypeCalendarEvent); sErr == nil {
 			lastState = st
@@ -829,6 +829,12 @@ func (a *AccountService) handleCalendarEventSet(ctx context.Context, rawArgs jso
 		if err := json.Unmarshal([]byte(rec.EventJSON), &evMap); err != nil {
 			notUpdated[rawID] = SetError{Type: "serverFail", Description: err.Error()}
 			continue
+		}
+		evMap["calendarIds"] = map[string]bool{rec.CalendarID: true}
+		if rec.RecurrenceID == nil && rec.IsRecurring {
+			if children, cErr := a.store.GetCalendarEventOverrides(ctx, rec.CalendarID, rec.UID); cErr == nil && len(children) > 0 {
+				FoldOverridesIntoEvent(evMap, children)
+			}
 		}
 		if err := ApplyJSONPatchObject(evMap, patch); err != nil {
 			notUpdated[rawID] = SetError{Type: "invalidPatch", Description: err.Error()}
@@ -927,22 +933,60 @@ func (a *AccountService) handleCalendarEventSet(ctx context.Context, rawArgs jso
 			continue
 		}
 
+		overrideChildren, oErr := BuildOverrideChildEvents(evMap)
+		if oErr != nil {
+			notUpdated[rawID] = SetError{Type: "invalidProperties", Properties: []string{"recurrenceOverrides"}, Description: oErr.Error()}
+			continue
+		}
+		defaultOrg := cmp.Or(targetCal.Email, a.PrimaryEmail())
+		var childValErr error
+		for _, occKey := range sortedKeys(overrideChildren) {
+			if _, err := JSCalendarToProtonParts(overrideChildren[occKey], defaultOrg); err != nil {
+				childValErr = err
+				break
+			}
+		}
+		if childValErr != nil {
+			notUpdated[rawID] = SetError{Type: "invalidProperties", Properties: []string{"recurrenceOverrides"}, Description: childValErr.Error()}
+			continue
+		}
+
 		if targetCal.ID != cal.ID {
-			// Move event between calendars: create on target, delete on source with DeletionReason=1.
+			// Move event (and any recurrence override children) between calendars.
 			newEv, setErr := a.pushNewProtonEvent(ctx, targetCal, evMap)
 			if setErr != nil {
 				notUpdated[rawID] = *setErr
 				continue
 			}
 			reasonMove := 1
+			moveDelActions := []ProtonSyncEventAction{{ID: rec.ID, DeletionReason: &reasonMove}}
+			var oldChildIDs []string
+			if rec.RecurrenceID == nil {
+				if oldChildren, cErr := a.store.GetCalendarEventOverrides(ctx, cal.ID, rec.UID); cErr == nil {
+					for _, ch := range oldChildren {
+						moveDelActions = append(moveDelActions, ProtonSyncEventAction{ID: ch.ID, DeletionReason: &reasonMove})
+						oldChildIDs = append(oldChildIDs, ch.ID)
+					}
+				}
+			}
 			_, _ = a.calClient.SyncMultipleEvents(ctx, cal.ID, ProtonSyncMultipleEventsReq{
 				MemberID: cal.MemberID,
-				Events:   []ProtonSyncEventAction{{ID: rec.ID, DeletionReason: &reasonMove}},
+				Events:   moveDelActions,
 			})
+			for _, chID := range oldChildIDs {
+				_, _, _ = a.store.SoftDeleteCalendarEvent(ctx, chID)
+			}
 			_, _, _ = a.store.SoftDeleteCalendarEvent(ctx, rec.ID)
-			if _, err := a.decodeAndStoreProtonEvent(ctx, targetCal, newEv); err != nil {
+			storedNew, err := a.decodeAndStoreProtonEvent(ctx, targetCal, newEv)
+			if err != nil {
 				notUpdated[rawID] = SetError{Type: "serverFail", Description: err.Error()}
 				continue
+			}
+			if len(overrideChildren) > 0 {
+				if setErr := a.syncRecurrenceOverrideChildren(ctx, targetCal, storedNew.UID, overrideChildren); setErr != nil {
+					notUpdated[rawID] = *setErr
+					continue
+				}
 			}
 			if st, sErr := a.store.State(ctx, DataTypeCalendarEvent); sErr == nil {
 				lastState = st
@@ -956,9 +1000,16 @@ func (a *AccountService) handleCalendarEventSet(ctx context.Context, rawArgs jso
 			notUpdated[rawID] = *setErr
 			continue
 		}
-		if _, err := a.decodeAndStoreProtonEvent(ctx, cal, updatedEv); err != nil {
+		storedUpdated, err := a.decodeAndStoreProtonEvent(ctx, cal, updatedEv)
+		if err != nil {
 			notUpdated[rawID] = SetError{Type: "serverFail", Description: err.Error()}
 			continue
+		}
+		if rec.RecurrenceID == nil {
+			if setErr := a.syncRecurrenceOverrideChildren(ctx, cal, cmp.Or(storedUpdated.UID, rec.UID), overrideChildren); setErr != nil {
+				notUpdated[rawID] = *setErr
+				continue
+			}
 		}
 		if st, sErr := a.store.State(ctx, DataTypeCalendarEvent); sErr == nil {
 			lastState = st
@@ -967,7 +1018,11 @@ func (a *AccountService) handleCalendarEventSet(ctx context.Context, rawArgs jso
 	}
 
 	// --- Destroy ---
-	byCalDelete := make(map[string][]string)
+	type deleteTarget struct {
+		rawID string
+		id    string
+	}
+	byCalDelete := make(map[string][]deleteTarget)
 	for _, rawID := range args.Destroy {
 		id := resolveCreationID(rawID, createdIDs)
 		rec, found, err := a.store.GetCalendarEvent(ctx, id)
@@ -984,27 +1039,33 @@ func (a *AccountService) handleCalendarEventSet(ctx context.Context, rawArgs jso
 			notDestroyed[rawID] = SetError{Type: "forbidden", Description: "calendar is read-only"}
 			continue
 		}
-		byCalDelete[cal.ID] = append(byCalDelete[cal.ID], id)
+		byCalDelete[cal.ID] = append(byCalDelete[cal.ID], deleteTarget{rawID: rawID, id: id})
 	}
 
-	for calID, ids := range byCalDelete {
+	type deleteActionMeta struct {
+		rawID   string
+		id      string
+		isChild bool
+	}
+	for calID, targets := range byCalDelete {
 		cal, ok, err := a.store.GetCalendar(ctx, calID)
 		if err != nil || !ok {
-			for _, id := range ids {
-				notDestroyed[id] = SetError{Type: "serverFail", Description: "calendar missing"}
+			for _, t := range targets {
+				notDestroyed[t.rawID] = SetError{Type: "serverFail", Description: "calendar missing"}
 			}
 			continue
 		}
 		reasonNormal := 0
-		actions := make([]ProtonSyncEventAction, 0, len(ids))
-		childIDs := make([]string, 0)
-		for _, id := range ids {
-			actions = append(actions, ProtonSyncEventAction{ID: id, DeletionReason: &reasonNormal})
-			if rec, found, _ := a.store.GetCalendarEvent(ctx, id); found && rec.RecurrenceID == nil && rec.IsRecurring {
+		actions := make([]ProtonSyncEventAction, 0, len(targets))
+		metas := make([]deleteActionMeta, 0, len(targets))
+		for _, t := range targets {
+			actions = append(actions, ProtonSyncEventAction{ID: t.id, DeletionReason: &reasonNormal})
+			metas = append(metas, deleteActionMeta{rawID: t.rawID, id: t.id, isChild: false})
+			if rec, found, _ := a.store.GetCalendarEvent(ctx, t.id); found && rec.RecurrenceID == nil && rec.IsRecurring {
 				if children, err := a.store.GetCalendarEventOverrides(ctx, calID, rec.UID); err == nil {
 					for _, ch := range children {
 						actions = append(actions, ProtonSyncEventAction{ID: ch.ID, DeletionReason: &reasonNormal})
-						childIDs = append(childIDs, ch.ID)
+						metas = append(metas, deleteActionMeta{id: ch.ID, isChild: true})
 					}
 				}
 			}
@@ -1015,8 +1076,8 @@ func (a *AccountService) handleCalendarEventSet(ctx context.Context, rawArgs jso
 			Events:   actions,
 		})
 		if err != nil {
-			for _, id := range ids {
-				notDestroyed[id] = SetError{Type: "serverFail", Description: err.Error()}
+			for _, t := range targets {
+				notDestroyed[t.rawID] = SetError{Type: "serverFail", Description: err.Error()}
 			}
 			continue
 		}
@@ -1026,18 +1087,28 @@ func (a *AccountService) handleCalendarEventSet(ctx context.Context, rawArgs jso
 				failedIdx[r.Index] = r.Response.Error
 			}
 		}
-		for _, chID := range childIDs {
-			_, _, _ = a.store.SoftDeleteCalendarEvent(ctx, chID)
-		}
-		for idx, id := range ids {
-			if errMsg, failed := failedIdx[idx]; failed {
-				notDestroyed[id] = SetError{Type: "serverFail", Description: errMsg}
+		// Apply only confirmed successes, mapping each response index directly to its submitted action.
+		for idx, meta := range metas {
+			if !meta.isChild {
 				continue
 			}
-			if _, st, err := a.store.SoftDeleteCalendarEvent(ctx, id); err == nil && st != "" {
+			if _, failed := failedIdx[idx]; failed {
+				continue
+			}
+			_, _, _ = a.store.SoftDeleteCalendarEvent(ctx, meta.id)
+		}
+		for idx, meta := range metas {
+			if meta.isChild {
+				continue
+			}
+			if errMsg, failed := failedIdx[idx]; failed {
+				notDestroyed[meta.rawID] = SetError{Type: "serverFail", Description: errMsg}
+				continue
+			}
+			if _, st, err := a.store.SoftDeleteCalendarEvent(ctx, meta.id); err == nil && st != "" {
 				lastState = st
 			}
-			destroyed = append(destroyed, id)
+			destroyed = append(destroyed, meta.id)
 		}
 	}
 
@@ -1161,21 +1232,101 @@ func (a *AccountService) findSelfAttendeeID(ev ProtonCalendarEvent) string {
 	return ""
 }
 
-func (a *AccountService) pushNewProtonEvent(ctx context.Context, cal store.CalendarRecord, evMap map[string]any) (ProtonCalendarEvent, *SetError) {
-	keys, err := a.ensureCalendarKeys(ctx, cal)
+func (a *AccountService) syncRecurrenceOverrideChildren(
+	ctx context.Context,
+	cal store.CalendarRecord,
+	masterUID string,
+	desiredChildren map[string]map[string]any,
+) *SetError {
+	existing, err := a.store.GetCalendarEventOverrides(ctx, cal.ID, masterUID)
 	if err != nil {
-		return ProtonCalendarEvent{}, &SetError{Type: "serverFail", Description: fmt.Sprintf("unlock calendar keys: %v", err)}
+		return &SetError{Type: "serverFail", Description: err.Error()}
 	}
+	if len(existing) == 0 && len(desiredChildren) == 0 {
+		return nil
+	}
+
+	existingByOcc := make(map[string]store.CalendarEventRecord, len(existing))
+	for _, ch := range existing {
+		if ch.RecurrenceIDLocal != "" {
+			existingByOcc[ch.RecurrenceIDLocal] = ch
+		}
+	}
+
+	// Create or update desired detached RECURRENCE-ID child events.
+	for _, occKey := range sortedKeys(desiredChildren) {
+		childMap := desiredChildren[occKey]
+		if prev, ok := existingByOcc[occKey]; ok {
+			updatedChild, setErr := a.pushUpdatedProtonEvent(ctx, cal, prev, childMap)
+			if setErr != nil {
+				return setErr
+			}
+			if _, err := a.decodeAndStoreProtonEvent(ctx, cal, updatedChild); err != nil {
+				return &SetError{Type: "serverFail", Description: err.Error()}
+			}
+		} else {
+			createdChild, setErr := a.pushNewProtonEvent(ctx, cal, childMap)
+			if setErr != nil {
+				return setErr
+			}
+			if _, err := a.decodeAndStoreProtonEvent(ctx, cal, createdChild); err != nil {
+				return &SetError{Type: "serverFail", Description: err.Error()}
+			}
+		}
+	}
+
+	// Remove detached child events that are no longer in desiredChildren.
+	var toDelete []store.CalendarEventRecord
+	for _, occKey := range sortedKeys(existingByOcc) {
+		if _, keep := desiredChildren[occKey]; !keep {
+			toDelete = append(toDelete, existingByOcc[occKey])
+		}
+	}
+	if len(toDelete) > 0 {
+		reasonNormal := 0
+		actions := make([]ProtonSyncEventAction, len(toDelete))
+		for i, prev := range toDelete {
+			actions[i] = ProtonSyncEventAction{ID: prev.ID, DeletionReason: &reasonNormal}
+		}
+		resps, err := a.calClient.SyncMultipleEvents(ctx, cal.ID, ProtonSyncMultipleEventsReq{
+			MemberID: cal.MemberID,
+			Events:   actions,
+		})
+		if err != nil {
+			return &SetError{Type: "serverFail", Description: err.Error()}
+		}
+		failedIdx := make(map[int]string)
+		for _, r := range resps {
+			if r.Response.Code != 0 && proton.Code(r.Response.Code) != proton.SuccessCode {
+				failedIdx[r.Index] = r.Response.Error
+			}
+		}
+		for i, prev := range toDelete {
+			if errMsg, failed := failedIdx[i]; failed {
+				return &SetError{Type: "serverFail", Description: errMsg}
+			}
+			if _, _, err := a.store.SoftDeleteCalendarEvent(ctx, prev.ID); err != nil {
+				return &SetError{Type: "serverFail", Description: err.Error()}
+			}
+		}
+	}
+
+	return nil
+}
+
+func (a *AccountService) pushNewProtonEvent(ctx context.Context, cal store.CalendarRecord, evMap map[string]any) (ProtonCalendarEvent, *SetError) {
 	plainParts, err := JSCalendarToProtonParts(evMap, cmp.Or(cal.Email, a.PrimaryEmail()))
 	if err != nil {
 		return ProtonCalendarEvent{}, &SetError{Type: "invalidProperties", Description: err.Error()}
 	}
 
 	var syncData *ProtonSyncEventData
-	if err := a.withAddrKR(cal.AddressID, func(_, addrKR *crypto.KeyRing) error {
-		var eErr error
-		syncData, eErr = EncryptCalendarEventParts(plainParts, keys.AllKR, keys.PrimaryKR, addrKR, "", "")
-		return eErr
+	if err := a.withCalendarKeys(ctx, cal, func(keys *UnlockedCalendarKeys) error {
+		return a.withAddrKR(cal.AddressID, func(_, addrKR *crypto.KeyRing) error {
+			var eErr error
+			syncData, eErr = EncryptCalendarEventParts(plainParts, keys.AllKR, keys.PrimaryKR, addrKR, "", "", "", false)
+			return eErr
+		})
 	}); err != nil {
 		return ProtonCalendarEvent{}, &SetError{Type: "serverFail", Description: err.Error()}
 	}
@@ -1206,23 +1357,22 @@ func (a *AccountService) pushUpdatedProtonEvent(
 	existing store.CalendarEventRecord,
 	evMap map[string]any,
 ) (ProtonCalendarEvent, *SetError) {
-	keys, err := a.ensureCalendarKeys(ctx, cal)
-	if err != nil {
-		return ProtonCalendarEvent{}, &SetError{Type: "serverFail", Description: fmt.Sprintf("unlock calendar keys: %v", err)}
-	}
 	plainParts, err := JSCalendarToProtonParts(evMap, cmp.Or(cal.Email, a.PrimaryEmail()))
 	if err != nil {
 		return ProtonCalendarEvent{}, &SetError{Type: "invalidProperties", Description: err.Error()}
 	}
 
 	var syncData *ProtonSyncEventData
-	if err := a.withAddrKR(cal.AddressID, func(_, addrKR *crypto.KeyRing) error {
-		var eErr error
-		syncData, eErr = EncryptCalendarEventParts(
-			plainParts, keys.AllKR, keys.PrimaryKR, addrKR,
-			existing.SharedKeyPacket, existing.CalendarKeyPacket,
-		)
-		return eErr
+	if err := a.withCalendarKeys(ctx, cal, func(keys *UnlockedCalendarKeys) error {
+		return a.withAddrKR(cal.AddressID, func(_, addrKR *crypto.KeyRing) error {
+			var eErr error
+			syncData, eErr = EncryptCalendarEventParts(
+				plainParts, keys.AllKR, keys.PrimaryKR, addrKR,
+				existing.AddressKeyPacket, existing.SharedKeyPacket, existing.CalendarKeyPacket,
+				true,
+			)
+			return eErr
+		})
 	}); err != nil {
 		return ProtonCalendarEvent{}, &SetError{Type: "serverFail", Description: err.Error()}
 	}
@@ -1255,10 +1405,54 @@ func generateProtonCalendarUID() string {
 
 // --- Calendar Sync, Key Cache & Per-Calendar Model Event Loop ---
 
-func (a *AccountService) getCachedCalendarKeys(calID string) *UnlockedCalendarKeys {
+// withCachedCalendarKeys invokes fn with the cached keyring (or nil if uncached) while holding
+// calKeysMu.RLock so concurrent key refreshes or shutdown clearing cannot zero private key material mid-use.
+func (a *AccountService) withCachedCalendarKeys(calID string, fn func(*UnlockedCalendarKeys) error) error {
 	a.calKeysMu.RLock()
 	defer a.calKeysMu.RUnlock()
-	return a.calKeys[calID]
+	return fn(a.calKeys[calID])
+}
+
+// withCalendarKeys ensures calendar keys are unlocked and cached, then invokes fn while holding calKeysMu.RLock.
+func (a *AccountService) withCalendarKeys(ctx context.Context, cal store.CalendarRecord, fn func(*UnlockedCalendarKeys) error) error {
+	a.calKeysMu.RLock()
+	if cached := a.calKeys[cal.ID]; cached != nil {
+		err := fn(cached)
+		a.calKeysMu.RUnlock()
+		return err
+	}
+	a.calKeysMu.RUnlock()
+
+	bootstrap, err := a.calClient.BootstrapCalendar(ctx, cal.ID)
+	if err != nil {
+		return fmt.Errorf("unlock calendar keys: %w", err)
+	}
+	member := a.pickOwnMember(bootstrap.Members, cal.MemberID)
+	a.identityMu.RLock()
+	idState := a.identity.Clone()
+	a.identityMu.RUnlock()
+
+	keys, err := UnlockCalendarKeyRing(bootstrap, member, idState, a.keyPassProvider.KeyPass())
+	if err != nil {
+		return fmt.Errorf("unlock calendar keys: %w", err)
+	}
+
+	a.calKeysMu.Lock()
+	if existing := a.calKeys[cal.ID]; existing != nil {
+		// Another goroutine unlocked and cached keys first; discard ours and use the cached copy.
+		keys.ClearPrivateParams()
+	} else {
+		a.calKeys[cal.ID] = keys
+	}
+	a.calKeysMu.Unlock()
+
+	a.calKeysMu.RLock()
+	defer a.calKeysMu.RUnlock()
+	cached := a.calKeys[cal.ID]
+	if cached == nil {
+		return errors.New("calendar keys invalidated concurrently")
+	}
+	return fn(cached)
 }
 
 func (a *AccountService) setCachedCalendarKeys(calID string, keys *UnlockedCalendarKeys) {
@@ -1286,27 +1480,6 @@ func (a *AccountService) clearAllCalendarKeys() {
 		delete(a.calKeys, id)
 	}
 	a.calKeysMu.Unlock()
-}
-
-func (a *AccountService) ensureCalendarKeys(ctx context.Context, cal store.CalendarRecord) (*UnlockedCalendarKeys, error) {
-	if cached := a.getCachedCalendarKeys(cal.ID); cached != nil {
-		return cached, nil
-	}
-	bootstrap, err := a.calClient.BootstrapCalendar(ctx, cal.ID)
-	if err != nil {
-		return nil, err
-	}
-	member := a.pickOwnMember(bootstrap.Members, cal.MemberID)
-	a.identityMu.RLock()
-	idState := a.identity.Clone()
-	a.identityMu.RUnlock()
-
-	keys, err := UnlockCalendarKeyRing(bootstrap, member, idState, a.keyPassProvider.KeyPass())
-	if err != nil {
-		return nil, err
-	}
-	a.setCachedCalendarKeys(cal.ID, keys)
-	return keys, nil
 }
 
 func (a *AccountService) pickOwnMember(members []ProtonCalendarMember, hintMemberID string) ProtonCalendarMember {
@@ -1405,11 +1578,6 @@ func (a *AccountService) buildCalendarRecord(ctx context.Context, pCal ProtonCal
 }
 
 func (a *AccountService) decodeAndStoreProtonEvent(ctx context.Context, cal store.CalendarRecord, ev ProtonCalendarEvent) (store.CalendarEventRecord, error) {
-	var calKR *crypto.KeyRing
-	if keys := a.getCachedCalendarKeys(cal.ID); keys != nil {
-		calKR = keys.AllKR
-	}
-
 	var (
 		sharedParts   []string
 		calParts      []string
@@ -1420,17 +1588,24 @@ func (a *AccountService) decodeAndStoreProtonEvent(ctx context.Context, cal stor
 		addrID = *ev.AddressID
 	}
 
-	decErr := a.withAddrKR(addrID, func(_, addrKR *crypto.KeyRing) error {
-		var err error
-		sharedParts, calParts, attendeeParts, err = DecryptCalendarEventParts(ev, calKR, addrKR)
+	decErr := a.withCachedCalendarKeys(cal.ID, func(keys *UnlockedCalendarKeys) error {
+		var calKR *crypto.KeyRing
+		if keys != nil {
+			calKR = keys.AllKR
+		}
+		err := a.withAddrKR(addrID, func(_, addrKR *crypto.KeyRing) error {
+			var dErr error
+			sharedParts, calParts, attendeeParts, dErr = DecryptCalendarEventParts(ev, calKR, addrKR)
+			return dErr
+		})
+		if err != nil {
+			// Retry without addrKR if it's a cleartext subscribed/holiday event.
+			sharedParts, calParts, attendeeParts, err = DecryptCalendarEventParts(ev, calKR, nil)
+		}
 		return err
 	})
 	if decErr != nil {
-		// Retry without addrKR if it's a cleartext subscribed/holiday event.
-		sharedParts, calParts, attendeeParts, decErr = DecryptCalendarEventParts(ev, calKR, nil)
-		if decErr != nil {
-			return store.CalendarEventRecord{}, decErr
-		}
+		return store.CalendarEventRecord{}, decErr
 	}
 
 	rec, err := DecodeProtonCalendarEvent(ev, sharedParts, calParts, attendeeParts)
@@ -1491,9 +1666,21 @@ func (a *AccountService) syncCalendars(ctx context.Context) error {
 	return nil
 }
 
+func isProtonNotFoundError(err error) bool {
+	if apiErr, ok := errors.AsType[*proton.APIError](err); ok {
+		return apiErr.Status == http.StatusNotFound || apiErr.Code == 2501
+	}
+	return false
+}
+
 func (a *AccountService) syncSingleCalendarEvents(ctx context.Context, cal store.CalendarRecord, changedTypes map[string]string) error {
+	// Ensure personal calendar keys are unlocked before decrypting events (e.g. after a transient bootstrap failure).
+	if cal.CalType == ProtonCalTypePersonal {
+		_ = a.withCalendarKeys(ctx, cal, func(_ *UnlockedCalendarKeys) error { return nil })
+	}
+
 	// Capture latest model event ID BEFORE listing so changes arriving during initial listing are picked up on next poll.
-	latestModelID, _ := a.calClient.GetLatestModelEventID(ctx, cal.ID)
+	latestModelID, modelErr := a.calClient.GetLatestModelEventID(ctx, cal.ID)
 
 	events, err := a.calClient.ListCalendarEvents(ctx, cal.ID)
 	if err != nil {
@@ -1501,6 +1688,7 @@ func (a *AccountService) syncSingleCalendarEvents(ctx context.Context, cal store
 	}
 
 	liveEventIDs := make(map[string]struct{}, len(events))
+	var firstApplyErr error
 	for _, ev := range events {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -1510,20 +1698,36 @@ func (a *AccountService) syncSingleCalendarEvents(ctx context.Context, cal store
 			a.log.WithError(err).WithFields(map[string]any{
 				"calendarID": cal.ID,
 				"eventID":    ev.ID,
-			}).Debug("Skipping undecryptable calendar event")
+			}).Debug("Failed to decode or store calendar event during sync")
+			if firstApplyErr == nil {
+				firstApplyErr = err
+			}
 			continue
 		}
 	}
 
-	if changed, st, err := a.store.ReconcileCalendarEventIDs(ctx, cal.ID, liveEventIDs); err == nil && changed {
+	changed, st, err := a.store.ReconcileCalendarEventIDs(ctx, cal.ID, liveEventIDs)
+	if err != nil {
+		return err
+	}
+	if changed {
 		changedTypes[DataTypeCalendarEvent] = st
 	}
 	if st, err := a.store.State(ctx, DataTypeCalendarEvent); err == nil && len(events) > 0 {
 		changedTypes[DataTypeCalendarEvent] = st
 	}
 
+	if firstApplyErr != nil {
+		// Do not advance the model event cursor until the snapshot applies cleanly.
+		return firstApplyErr
+	}
+	if modelErr != nil {
+		return modelErr
+	}
 	if latestModelID != "" {
-		_ = a.store.SetCalendarModelEventID(ctx, cal.ID, latestModelID)
+		if err := a.store.SetCalendarModelEventID(ctx, cal.ID, latestModelID); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1574,8 +1778,9 @@ func (a *AccountService) pollAllCalendarModelEvents(ctx context.Context) {
 			return
 		}
 		if cal.ModelEventID == "" {
-			if latest, err := a.calClient.GetLatestModelEventID(ctx, cal.ID); err == nil && latest != "" {
-				_ = a.store.SetCalendarModelEventID(ctx, cal.ID, latest)
+			// Initial event snapshot has not succeeded yet; retry full calendar listing instead of jumping to latest cursor.
+			if err := a.syncSingleCalendarEvents(ctx, cal, changedTypes); err != nil && ctx.Err() == nil {
+				a.log.WithError(err).WithField("calendarID", cal.ID).Debug("Retrying initial calendar snapshot failed")
 			}
 			continue
 		}
@@ -1605,18 +1810,35 @@ func (a *AccountService) pollCalendarModelEvents(ctx context.Context, cal store.
 		for _, ev := range resp.CalendarEvents {
 			switch proton.EventAction(ev.Action) {
 			case proton.EventDelete:
-				if changed, st, err := a.store.SoftDeleteCalendarEvent(ctx, ev.ID); err == nil && changed {
+				changed, st, err := a.store.SoftDeleteCalendarEvent(ctx, ev.ID)
+				if err != nil {
+					a.log.WithError(err).WithFields(map[string]any{"calendarID": cal.ID, "eventID": ev.ID}).Debug("Failed to delete calendar event; keeping poll cursor")
+					return
+				}
+				if changed {
 					changedTypes[DataTypeCalendarEvent] = st
 				}
 			case proton.EventCreate, proton.EventUpdate, proton.EventUpdateFlags:
 				fullEv, fErr := a.calClient.GetCalendarEvent(ctx, cal.ID, ev.ID)
 				if fErr != nil {
-					continue
-				}
-				if _, dErr := a.decodeAndStoreProtonEvent(ctx, cal, fullEv); dErr == nil {
-					if st, sErr := a.store.State(ctx, DataTypeCalendarEvent); sErr == nil {
-						changedTypes[DataTypeCalendarEvent] = st
+					if isProtonNotFoundError(fErr) {
+						if changed, st, delErr := a.store.SoftDeleteCalendarEvent(ctx, ev.ID); delErr == nil && changed {
+							changedTypes[DataTypeCalendarEvent] = st
+						}
+						continue
 					}
+					a.log.WithError(fErr).WithFields(map[string]any{"calendarID": cal.ID, "eventID": ev.ID}).Debug("Failed to fetch calendar event; keeping poll cursor")
+					return
+				}
+				if cal.CalType == ProtonCalTypePersonal {
+					_ = a.withCalendarKeys(ctx, cal, func(_ *UnlockedCalendarKeys) error { return nil })
+				}
+				if _, dErr := a.decodeAndStoreProtonEvent(ctx, cal, fullEv); dErr != nil {
+					a.log.WithError(dErr).WithFields(map[string]any{"calendarID": cal.ID, "eventID": ev.ID}).Debug("Failed to decode/store calendar event; keeping poll cursor")
+					return
+				}
+				if st, sErr := a.store.State(ctx, DataTypeCalendarEvent); sErr == nil {
+					changedTypes[DataTypeCalendarEvent] = st
 				}
 			}
 		}
@@ -1633,7 +1855,12 @@ func (a *AccountService) pollCalendarModelEvents(ctx context.Context, cal store.
 						cal.DefaultAlertsAllDay = string(b)
 					}
 				}
-				if changed, st, err := a.store.UpsertCalendar(ctx, cal); err == nil && changed {
+				changed, st, err := a.store.UpsertCalendar(ctx, cal)
+				if err != nil {
+					a.log.WithError(err).WithField("calendarID", cal.ID).Debug("Failed to store calendar settings; keeping poll cursor")
+					return
+				}
+				if changed {
 					changedTypes[DataTypeCalendar] = st
 				}
 			}
@@ -1647,15 +1874,24 @@ func (a *AccountService) pollCalendarModelEvents(ctx context.Context, cal store.
 				cal.Display = mEv.Member.Display != 0
 				cal.Permissions = mEv.Member.Permissions
 				cal.Priority = mEv.Member.Priority
-				if changed, st, err := a.store.UpsertCalendar(ctx, cal); err == nil && changed {
+				changed, st, err := a.store.UpsertCalendar(ctx, cal)
+				if err != nil {
+					a.log.WithError(err).WithField("calendarID", cal.ID).Debug("Failed to store calendar member update; keeping poll cursor")
+					return
+				}
+				if changed {
 					changedTypes[DataTypeCalendar] = st
 				}
 			}
 		}
 
+		// All changes in this page succeeded; safe to advance the cursor.
 		if resp.CalendarModelEventID != "" && resp.CalendarModelEventID != cursor {
 			cursor = resp.CalendarModelEventID
-			_ = a.store.SetCalendarModelEventID(ctx, cal.ID, cursor)
+			if err := a.store.SetCalendarModelEventID(ctx, cal.ID, cursor); err != nil {
+				a.log.WithError(err).WithField("calendarID", cal.ID).Debug("Failed to persist calendar poll cursor")
+				return
+			}
 		}
 		if resp.More == 0 {
 			break

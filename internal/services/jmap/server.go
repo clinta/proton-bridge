@@ -27,6 +27,8 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -129,6 +131,15 @@ func (s *Server) UnregisterAccount(userID string) {
 	s.mu.Unlock()
 	s.BumpSessionState()
 	s.log.WithField("userID", userID).Info("Unregistered JMAP account")
+}
+
+// DeleteUserData removes any persisted JMAP cache directory for userID, even if the user
+// is currently logged out or JMAP is disabled.
+func (s *Server) DeleteUserData(userID string) error {
+	if s == nil || s.cfg.DataDir == "" || userID == "" {
+		return nil
+	}
+	return os.RemoveAll(filepath.Join(s.cfg.DataDir, userID))
 }
 
 // BumpSessionState increments the global session state token returned in Session & API responses.

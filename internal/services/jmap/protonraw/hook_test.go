@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/ProtonMail/go-proton-api"
+	"github.com/go-resty/resty/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -80,4 +81,29 @@ func TestHookObservesConversationIDsPassiveMessagesAndCoreExtras(t *testing.T) {
 	require.Equal(t, "ev2", gotExtras.EventID)
 	require.NotEmpty(t, gotExtras.Contacts)
 	require.NotEmpty(t, gotExtras.CalendarMembers)
+}
+
+func TestHookCapturesPerRequestHeadersOverClientDefaults(t *testing.T) {
+	h := NewHook()
+	rc := resty.New()
+	rc.SetBaseURL("https://mail-api.proton.me")
+	rc.SetHeader("User-Agent", "default-ua")
+
+	req := rc.R()
+	req.URL = "https://mail-api.proton.me/core/v4/events/latest"
+	req.SetHeader("x-pm-appversion", "linux-bridge@3.27.3")
+	req.SetHeader("x-pm-uid", "uid-123")
+	req.SetHeader("Authorization", "Bearer tok-abc")
+	req.SetHeader("User-Agent", "ProtonMailBridge/3.27.3")
+
+	h.observePreRequest(rc, req)
+
+	baseURL, httpClient, appVersion, userAgent := h.TransportInfo()
+	uid, accessToken := h.AuthTokens()
+	require.Equal(t, "https://mail-api.proton.me", baseURL)
+	require.NotNil(t, httpClient)
+	require.Equal(t, "linux-bridge@3.27.3", appVersion)
+	require.Equal(t, "ProtonMailBridge/3.27.3", userAgent)
+	require.Equal(t, "uid-123", uid)
+	require.Equal(t, "tok-abc", accessToken)
 }

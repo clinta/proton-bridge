@@ -148,8 +148,10 @@ func CreateDraftFromRFC822(
 
 // SendExistingDraft sends an existing Proton draft in-place via SendDraft so the
 // Proton message ID is preserved across the Draft -> Sent transition.
-// If rawRFC822 is provided, it is used to build MIME/text packages directly; otherwise
-// the draft body and attachments are decrypted from Proton.
+// If explicitEnvelope is true, delivery is strictly restricted to envelopeTo (RFC 8621 §7.5);
+// otherwise recipients are derived from the draft's To/CC/BCC headers.
+// If rawRFC822 is provided, it is used to build MIME/text packages directly (with Bcc headers
+// stripped from outbound MIME); otherwise the draft body and attachments are decrypted from Proton.
 func SendExistingDraft(
 	ctx context.Context,
 	client *proton.Client,
@@ -159,8 +161,13 @@ func SendExistingDraft(
 	draftID string,
 	fromEmail string,
 	envelopeTo []string,
+	explicitEnvelope bool,
 	rawRFC822 []byte,
 ) (proton.Message, error) {
+	if explicitEnvelope && len(envelopeTo) == 0 {
+		return proton.Message{}, ErrInvalidListOfRecipients
+	}
+
 	draft, err := client.GetMessage(ctx, draftID)
 	if err != nil {
 		return proton.Message{}, fmt.Errorf("failed to load draft %s: %w", draftID, err)
@@ -178,6 +185,25 @@ func SendExistingDraft(
 	settings, err := client.GetMailSettings(ctx)
 	if err != nil {
 		return proton.Message{}, fmt.Errorf("failed to get mail settings: %w", err)
+	}
+
+	// If no cached raw RFC 822 is available and the draft has attachments, fetch the full
+	// message so outbound MIME packages include all attachments rather than body text alone.
+	if len(rawRFC822) == 0 && len(draft.Attachments) > 0 {
+		full, fErr := client.GetFullMessage(ctx, draftID, usertypes.NewProtonAPIScheduler(panicHandler), proton.NewDefaultAttachmentAllocator())
+		if fErr != nil {
+			return proton.Message{}, fmt.Errorf("failed to load full draft %s with attachments: %w", draftID, fErr)
+		}
+		var buf bytes.Buffer
+		if bErr := usertypes.WithAddrKR(identity.User, fromAddr, keyPass, func(_, addrKR *crypto.KeyRing) error {
+			return message.DecryptAndBuildRFC822Into(addrKR, full.Message, full.AttData, message.JobOptions{
+				IgnoreDecryptionErrors: false,
+				SanitizeDate:           true,
+			}, &buf)
+		}); bErr != nil {
+			return proton.Message{}, fmt.Errorf("failed to reconstruct draft %s RFC822: %w", draftID, bErr)
+		}
+		rawRFC822 = buf.Bytes()
 	}
 
 	var sent proton.Message
@@ -202,19 +228,9 @@ func SendExistingDraft(
 		}
 
 		if len(rawRFC822) > 0 {
-			p, err := parser.New(bytes.NewReader(rawRFC822))
+			parsed, err := parseOutboundMIME(rawRFC822, hasPubKey, pubKeyData, pubKeyName)
 			if err != nil {
-				return fmt.Errorf("failed to parse raw message: %w", err)
-			}
-			p.AttachEmptyTextPartIfNoneExists()
-
-			if hasPubKey {
-				p.AttachPublicKey(pubKeyData, pubKeyName)
-			}
-
-			parsed, err := message.ParseWithParser(p, false)
-			if err != nil {
-				return fmt.Errorf("failed to parse message: %w", err)
+				return err
 			}
 
 			mimeBody = parsed.MIMEBody
@@ -241,45 +257,79 @@ func SendExistingDraft(
 			draftBodyText = string(dec)
 		}
 
-		// Sync any envelope-only recipients (e.g. BCC addresses omitted from RFC 822 headers)
-		// onto the Proton draft before SendDraft, since Proton requires all package recipients
-		// to exist on the draft's To/CC/BCC lists.
-		existingRcpts := xslices.Map(xslices.Join(draft.ToList, draft.CCList, draft.BCCList), func(addr *mail.Address) string {
-			return addr.Address
-		})
-		var extraBCC []*mail.Address
-		for _, rcpt := range envelopeTo {
-			if rcpt == "" {
-				continue
+		// Reconcile draft recipient lists with an explicit submission envelope (RFC 8621 §7.5)
+		// so Proton sends exclusively to envelopeTo and never leaks or delivers to unlisted recipients.
+		if explicitEnvelope {
+			inEnv := func(addr string) bool {
+				return slices.ContainsFunc(envelopeTo, func(rcpt string) bool {
+					return strings.EqualFold(rcpt, addr)
+				})
 			}
-			if !slices.ContainsFunc(existingRcpts, func(existing string) bool {
-				return strings.EqualFold(existing, rcpt)
-			}) {
-				existingRcpts = append(existingRcpts, rcpt)
-				extraBCC = append(extraBCC, &mail.Address{Address: rcpt})
+
+			newTo := make([]*mail.Address, 0, len(draft.ToList))
+			for _, a := range draft.ToList {
+				if inEnv(a.Address) {
+					newTo = append(newTo, a)
+				}
 			}
-		}
-		if len(extraBCC) > 0 {
-			sender := draft.Sender
-			if sender == nil || sender.Address == "" {
-				sender = &mail.Address{Address: fromAddr.Email, Name: fromAddr.DisplayName}
+			newCC := make([]*mail.Address, 0, len(draft.CCList))
+			for _, a := range draft.CCList {
+				if inEnv(a.Address) {
+					newCC = append(newCC, a)
+				}
 			}
-			updatedDraft, err := client.UpdateDraft(ctx, draft.ID, sendKR, proton.UpdateDraftReq{
-				Message: proton.DraftTemplate{
-					Subject:    draft.Subject,
-					Body:       draftBodyText,
-					MIMEType:   draft.MIMEType,
-					Sender:     sender,
-					ToList:     draft.ToList,
-					CCList:     draft.CCList,
-					BCCList:    append(slices.Clone(draft.BCCList), extraBCC...),
-					ExternalID: draft.ExternalID,
-				},
-			})
-			if err != nil {
-				return fmt.Errorf("failed to sync envelope BCC recipients onto draft %s: %w", draft.ID, err)
+			newBCC := make([]*mail.Address, 0, len(envelopeTo))
+			for _, a := range draft.BCCList {
+				if inEnv(a.Address) {
+					newBCC = append(newBCC, a)
+				}
 			}
-			draft = updatedDraft
+			for _, rcpt := range envelopeTo {
+				if rcpt == "" {
+					continue
+				}
+				alreadyListed := slices.ContainsFunc(xslices.Join(newTo, newCC, newBCC), func(a *mail.Address) bool {
+					return strings.EqualFold(a.Address, rcpt)
+				})
+				if !alreadyListed {
+					newBCC = append(newBCC, &mail.Address{Address: rcpt})
+				}
+			}
+
+			listsDiffer := func(a, b []*mail.Address) bool {
+				if len(a) != len(b) {
+					return true
+				}
+				for i := range a {
+					if !strings.EqualFold(a[i].Address, b[i].Address) {
+						return true
+					}
+				}
+				return false
+			}
+
+			if listsDiffer(draft.ToList, newTo) || listsDiffer(draft.CCList, newCC) || listsDiffer(draft.BCCList, newBCC) {
+				sender := draft.Sender
+				if sender == nil || sender.Address == "" {
+					sender = &mail.Address{Address: fromAddr.Email, Name: fromAddr.DisplayName}
+				}
+				updatedDraft, err := client.UpdateDraft(ctx, draft.ID, sendKR, proton.UpdateDraftReq{
+					Message: proton.DraftTemplate{
+						Subject:    draft.Subject,
+						Body:       draftBodyText,
+						MIMEType:   draft.MIMEType,
+						Sender:     sender,
+						ToList:     newTo,
+						CCList:     newCC,
+						BCCList:    newBCC,
+						ExternalID: draft.ExternalID,
+					},
+				})
+				if err != nil {
+					return fmt.Errorf("failed to sync envelope recipients onto draft %s: %w", draft.ID, err)
+				}
+				draft = updatedDraft
+			}
 		}
 
 		// Decrypt session keys for all existing attachments on the draft.
@@ -325,7 +375,7 @@ func SendExistingDraft(
 			attKeys[uploaded.ID] = sk
 		}
 
-		rcpts, err := resolveRecipientPrefs(ctx, client, panicHandler, userKR, settings, draft, envelopeTo)
+		rcpts, err := resolveRecipientPrefs(ctx, client, panicHandler, userKR, settings, draft, envelopeTo, explicitEnvelope)
 		if err != nil {
 			return err
 		}
@@ -363,6 +413,7 @@ func SendRawMessage(
 	authAddrID string,
 	fromEmail string,
 	envelopeTo []string,
+	explicitEnvelope bool,
 	rawRFC822 []byte,
 ) (proton.Message, error) {
 	draft, err := CreateDraftFromRFC822(ctx, client, panicHandler, identity, keyPass, addrMode, authAddrID, rawRFC822)
@@ -370,7 +421,7 @@ func SendRawMessage(
 		return proton.Message{}, err
 	}
 
-	sent, err := SendExistingDraft(ctx, client, panicHandler, identity, keyPass, draft.ID, fromEmail, envelopeTo, rawRFC822)
+	sent, err := SendExistingDraft(ctx, client, panicHandler, identity, keyPass, draft.ID, fromEmail, envelopeTo, explicitEnvelope, rawRFC822)
 	if err != nil {
 		_ = client.DeleteMessage(ctx, draft.ID)
 		return proton.Message{}, err
@@ -514,6 +565,49 @@ func uploadDraftAttachments(
 	return res, nil
 }
 
+func parseOutboundMIME(rawRFC822 []byte, hasPubKey bool, pubKeyData, pubKeyName string) (message.Message, error) {
+	p, err := parser.New(bytes.NewReader(rawRFC822))
+	if err != nil {
+		return message.Message{}, fmt.Errorf("failed to parse raw message: %w", err)
+	}
+	// Never expose Bcc / Resent-Bcc headers inside outbound MIME packages!
+	p.Root().Header.Del("Bcc")
+	p.Root().Header.Del("Resent-Bcc")
+	p.AttachEmptyTextPartIfNoneExists()
+
+	if hasPubKey {
+		p.AttachPublicKey(pubKeyData, pubKeyName)
+	}
+
+	parsed, err := message.ParseWithParser(p, false)
+	if err != nil {
+		return message.Message{}, fmt.Errorf("failed to parse message: %w", err)
+	}
+	return parsed, nil
+}
+
+func selectRecipientAddresses(draft proton.Message, envelopeTo []string, explicitEnvelope bool) ([]string, error) {
+	var addrList []string
+	if explicitEnvelope {
+		for _, rcpt := range envelopeTo {
+			if rcpt != "" && !slices.ContainsFunc(addrList, func(existing string) bool {
+				return strings.EqualFold(existing, rcpt)
+			}) {
+				addrList = append(addrList, rcpt)
+			}
+		}
+	} else {
+		addrList = xslices.Map(xslices.Join(draft.ToList, draft.CCList, draft.BCCList), func(addr *mail.Address) string {
+			return addr.Address
+		})
+	}
+
+	if len(addrList) == 0 {
+		return nil, ErrInvalidListOfRecipients
+	}
+	return addrList, nil
+}
+
 func resolveRecipientPrefs(
 	ctx context.Context,
 	client *proton.Client,
@@ -522,20 +616,11 @@ func resolveRecipientPrefs(
 	settings proton.MailSettings,
 	draft proton.Message,
 	envelopeTo []string,
+	explicitEnvelope bool,
 ) (recipients, error) {
-	addrList := xslices.Map(xslices.Join(draft.ToList, draft.CCList, draft.BCCList), func(addr *mail.Address) string {
-		return addr.Address
-	})
-	for _, rcpt := range envelopeTo {
-		if rcpt != "" && !slices.ContainsFunc(addrList, func(existing string) bool {
-			return strings.EqualFold(existing, rcpt)
-		}) {
-			addrList = append(addrList, rcpt)
-		}
-	}
-
-	if len(addrList) == 0 {
-		return nil, ErrInvalidListOfRecipients
+	addrList, err := selectRecipientAddresses(draft, envelopeTo, explicitEnvelope)
+	if err != nil {
+		return nil, err
 	}
 
 	prefs, err := parallel.MapContext(ctx, runtime.NumCPU(), addrList, func(ctx context.Context, recipient string) (proton.SendPreferences, error) {

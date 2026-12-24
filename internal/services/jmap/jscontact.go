@@ -162,15 +162,22 @@ func DecodeProtonContact(
 	log *logrus.Entry,
 ) (store.ContactRecord, []store.ContactPhoto, error) {
 	merged := make(vcard.Card)
-	var signedRaw, encRaw string
+	var (
+		signedRaw      string
+		encRaw         string
+		signedVerified = true
+	)
 
 	for _, c := range contact.Cards {
 		if c == nil {
 			continue
 		}
-		plainText, err := decodeSingleProtonCard(*c, userKR, log, contact.ID)
+		plainText, verified, err := decodeSingleProtonCard(*c, userKR, log, contact.ID)
 		if err != nil {
 			return store.ContactRecord{}, nil, err
+		}
+		if !verified {
+			signedVerified = false
 		}
 		switch c.Type {
 		case proton.CardTypeSigned, proton.CardTypeClear:
@@ -189,10 +196,7 @@ func DecodeProtonContact(
 
 		decCard, err := parseVCardString(plainText)
 		if err != nil {
-			if log != nil {
-				log.WithError(err).WithField("contactID", contact.ID).Warn("Skipping malformed Proton vCard part")
-			}
-			continue
+			return store.ContactRecord{}, nil, fmt.Errorf("parse Proton vCard part for contact %s: %w", contact.ID, err)
 		}
 		for k, fields := range decCard {
 			uk := strings.ToUpper(k)
@@ -224,6 +228,7 @@ func DecodeProtonContact(
 		ModifyTime:     contact.ModifyTime,
 		Size:           contact.Size,
 		Hydrated:       true,
+		SignedVerified: signedVerified,
 		CardJSON:       string(cardJSON),
 		SignedVCard:    signedRaw,
 		EncryptedVCard: encRaw,
@@ -231,29 +236,41 @@ func DecodeProtonContact(
 	return rec, photos, nil
 }
 
-func decodeSingleProtonCard(c proton.Card, userKR *crypto.KeyRing, log *logrus.Entry, contactID string) (string, error) {
+func decodeSingleProtonCard(c proton.Card, userKR *crypto.KeyRing, log *logrus.Entry, contactID string) (string, bool, error) {
 	data := c.Data
 	if c.Type&proton.CardTypeEncrypted != 0 {
 		enc, err := crypto.NewPGPMessageFromArmored(data)
 		if err != nil {
-			return "", fmt.Errorf("parse encrypted contact card: %w", err)
+			return "", false, fmt.Errorf("parse encrypted contact card: %w", err)
 		}
 		dec, err := userKR.Decrypt(enc, nil, crypto.GetUnixTime())
 		if err != nil {
-			return "", fmt.Errorf("decrypt contact card: %w", err)
+			return "", false, fmt.Errorf("decrypt contact card: %w", err)
 		}
 		data = dec.GetString()
 	}
 
-	if c.Type&proton.CardTypeSigned != 0 && c.Signature != "" {
-		if sig, err := crypto.NewPGPSignatureFromArmored(c.Signature); err == nil {
-			if vErr := userKR.VerifyDetached(crypto.NewPlainMessageFromString(data), sig, crypto.GetUnixTime()); vErr != nil && log != nil {
-				log.WithError(vErr).WithField("contactID", contactID).Debug("Contact card signature verification warning")
+	verified := true
+	if c.Type&proton.CardTypeSigned != 0 {
+		if c.Signature == "" {
+			verified = false
+			if log != nil {
+				log.WithField("contactID", contactID).Warn("Signed Proton contact card is missing signature")
+			}
+		} else if sig, err := crypto.NewPGPSignatureFromArmored(c.Signature); err != nil {
+			verified = false
+			if log != nil {
+				log.WithError(err).WithField("contactID", contactID).Warn("Failed to parse Proton contact card signature")
+			}
+		} else if vErr := userKR.VerifyDetached(crypto.NewPlainMessageFromString(data), sig, crypto.GetUnixTime()); vErr != nil {
+			verified = false
+			if log != nil {
+				log.WithError(vErr).WithField("contactID", contactID).Warn("Proton contact card signature verification failed")
 			}
 		}
 	}
 
-	return data, nil
+	return data, verified, nil
 }
 
 func parseVCardString(raw string) (vcard.Card, error) {
@@ -1954,7 +1971,7 @@ func cloneVCardParams(p vcard.Params) vcard.Params {
 	return out
 }
 
-func sortedKeys(m map[string]any) []string {
+func sortedKeys[V any](m map[string]V) []string {
 	return slices.Sorted(maps.Keys(m))
 }
 

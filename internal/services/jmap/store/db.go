@@ -146,6 +146,8 @@ func (s *Store) initSchema() error {
 	if _, err := s.db.Exec(schemaSQL); err != nil {
 		return fmt.Errorf("init jmap sqlite schema (ensure -tags sqlite_fts5): %w", err)
 	}
+	// Idempotent migration for databases created before signed_verified was added.
+	_, _ = s.db.Exec(`ALTER TABLE contacts ADD COLUMN signed_verified INTEGER NOT NULL DEFAULT 1`)
 
 	var epoch string
 	err := s.db.QueryRow(`SELECT value FROM meta WHERE key = 'epoch'`).Scan(&epoch)
@@ -529,6 +531,7 @@ CREATE TABLE IF NOT EXISTS contacts (
 	modify_time     INTEGER NOT NULL DEFAULT 0,
 	size            INTEGER NOT NULL DEFAULT 0,
 	hydrated        INTEGER NOT NULL DEFAULT 0,
+	signed_verified INTEGER NOT NULL DEFAULT 1,
 	card_json       TEXT NOT NULL DEFAULT '{}',
 	signed_vcard    TEXT NOT NULL DEFAULT '',
 	encrypted_vcard TEXT NOT NULL DEFAULT '',

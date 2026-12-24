@@ -48,19 +48,25 @@ type fakeCalendarAPI struct {
 	modelCursor map[string]string
 	pendingEvs  map[string][]ProtonCalendarModelEvent
 
-	personalCalls int
-	rsvpCalls     int
-	lastRSVPStat  int
+	personalCalls   int
+	rsvpCalls       int
+	lastRSVPStat    int
+	listCalls       int
+	lastSyncReqs    []ProtonSyncMultipleEventsReq
+	failDeleteIDs   map[string]string
+	failGetEventIDs map[string]error
 }
 
 func newFakeCalendarAPI() *fakeCalendarAPI {
 	return &fakeCalendarAPI{
-		primaryTZ:   "America/New_York",
-		calendars:   make(map[string]ProtonCalendar),
-		bootstraps:  make(map[string]ProtonCalendarBootstrap),
-		events:      make(map[string]map[string]ProtonCalendarEvent),
-		modelCursor: make(map[string]string),
-		pendingEvs:  make(map[string][]ProtonCalendarModelEvent),
+		primaryTZ:       "America/New_York",
+		calendars:       make(map[string]ProtonCalendar),
+		bootstraps:      make(map[string]ProtonCalendarBootstrap),
+		events:          make(map[string]map[string]ProtonCalendarEvent),
+		modelCursor:     make(map[string]string),
+		pendingEvs:      make(map[string][]ProtonCalendarModelEvent),
+		failDeleteIDs:   make(map[string]string),
+		failGetEventIDs: make(map[string]error),
 	}
 }
 
@@ -229,6 +235,7 @@ func (f *fakeCalendarAPI) DeleteCalendar(_ context.Context, calendarID string, _
 func (f *fakeCalendarAPI) ListCalendarEvents(_ context.Context, calendarID string) ([]ProtonCalendarEvent, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.listCalls++
 	m := f.events[calendarID]
 	out := make([]ProtonCalendarEvent, 0, len(m))
 	for _, ev := range m {
@@ -240,9 +247,12 @@ func (f *fakeCalendarAPI) ListCalendarEvents(_ context.Context, calendarID strin
 func (f *fakeCalendarAPI) GetCalendarEvent(_ context.Context, calendarID, eventID string) (ProtonCalendarEvent, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if err, fail := f.failGetEventIDs[eventID]; fail && err != nil {
+		return ProtonCalendarEvent{}, err
+	}
 	ev, ok := f.events[calendarID][eventID]
 	if !ok {
-		return ProtonCalendarEvent{}, errors.New("event not found")
+		return ProtonCalendarEvent{}, &proton.APIError{Status: http.StatusNotFound, Code: 2501, Message: "event not found"}
 	}
 	return ev, nil
 }
@@ -274,6 +284,7 @@ func (f *fakeCalendarAPI) GetModelEvents(_ context.Context, calendarID, eventID 
 func (f *fakeCalendarAPI) SyncMultipleEvents(_ context.Context, calendarID string, req ProtonSyncMultipleEventsReq) ([]ProtonSyncMultipleEventRes, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lastSyncReqs = append(f.lastSyncReqs, req)
 
 	if f.events[calendarID] == nil {
 		f.events[calendarID] = make(map[string]ProtonCalendarEvent)
@@ -286,6 +297,12 @@ func (f *fakeCalendarAPI) SyncMultipleEvents(_ context.Context, calendarID strin
 		r.Response.Code = int(proton.SuccessCode)
 
 		if act.Event == nil && act.ID != "" {
+			if errMsg, fail := f.failDeleteIDs[act.ID]; fail {
+				r.Response.Code = 2500
+				r.Response.Error = errMsg
+				resps = append(resps, r)
+				continue
+			}
 			delete(f.events[calendarID], act.ID)
 			resps = append(resps, r)
 			continue
@@ -300,11 +317,12 @@ func (f *fakeCalendarAPI) SyncMultipleEvents(_ context.Context, calendarID strin
 			prev = f.events[calendarID][evID]
 		}
 
-		// Parse start/end/uid from shared signed part for metadata fields.
+		// Parse start/end/uid/recurrence-id from shared signed part for metadata fields.
 		var sharedParts []ProtonCalendarEventPart
 		var uid string
 		var startTS, endTS int64
 		var fullDay int
+		var recID *int64
 		for _, sp := range act.Event.SharedEventContent {
 			sig := sp.Signature
 			sharedParts = append(sharedParts, ProtonCalendarEventPart{
@@ -327,6 +345,11 @@ func (f *fakeCalendarAPI) SyncMultipleEvents(_ context.Context, calendarID strin
 					case "DTEND":
 						_, _, t, _ := parseICalDateTime(p)
 						endTS = t.Unix()
+					case "RECURRENCE-ID":
+						_, _, t, _ := parseICalDateTime(p)
+						if !t.IsZero() {
+							recID = new(t.Unix())
+						}
 					}
 				}
 			}
@@ -366,6 +389,7 @@ func (f *fakeCalendarAPI) SyncMultipleEvents(_ context.Context, calendarID strin
 			ID:                evID,
 			CalendarID:        calendarID,
 			UID:               uid,
+			RecurrenceID:      recID,
 			CreateTime:        now,
 			ModifyTime:        now,
 			Permissions:       act.Event.Permissions,
@@ -533,15 +557,26 @@ func TestJMAPCalendars_SessionProbeCryptoCRUDAndModelEvents(t *testing.T) {
 		} `json:"list"`
 	}
 	require.NoError(t, json.Unmarshal(probeResp.MethodResponses[1].Args, &piGet))
-	require.Len(t, piGet.List, 1)
-	require.Equal(t, "mailto:alice@example.test", piGet.List[0].CalendarAddress)
-	require.True(t, piGet.List[0].IsDefault)
+	// #7: Empty ParticipantIdentity list tells Flectar to send iMIP invites via JMAP Mail
+	// until server-side calendar scheduling is implemented.
+	require.Empty(t, piGet.List)
 
 	var calGet struct {
 		List []map[string]any `json:"list"`
 	}
 	require.NoError(t, json.Unmarshal(probeResp.MethodResponses[2].Args, &calGet))
 	require.Len(t, calGet.List, 2)
+	// #6: Verify Flectar's expected myRights fields (mayWriteOwn / mayWriteAll).
+	for _, c := range calGet.List {
+		rights := c["myRights"].(map[string]any)
+		if c["id"] == personalCal.ID {
+			require.Equal(t, true, rights["mayWriteOwn"])
+			require.Equal(t, true, rights["mayWriteAll"])
+		} else {
+			require.Equal(t, false, rights["mayWriteOwn"])
+			require.Equal(t, false, rights["mayWriteAll"])
+		}
+	}
 
 	// 2. CalendarEvent/set create recurring event with attendee + verify encryption on Proton + read back!
 	createEvResp := callJMAP([]string{CapCore, CapCalendars}, [][]any{
@@ -769,7 +804,7 @@ func TestJMAPCalendars_SessionProbeCryptoCRUDAndModelEvents(t *testing.T) {
 	require.Equal(t, workCalID, fakeCal.defaultCalID)
 
 	// 6. Test per-calendar model event loop detecting a remote deletion + publishing SSE!
-	sub, _ := srv.PushHub().subscribe(u.userID, map[string]struct{}{DataTypeCalendarEvent: {}}, 0)
+	sub, _, _, _ := srv.PushHub().subscribe(u.userID, map[string]struct{}{DataTypeCalendarEvent: {}}, 0)
 	defer srv.PushHub().unsubscribe(sub)
 
 	fakeCal.mu.Lock()
@@ -786,7 +821,9 @@ func TestJMAPCalendars_SessionProbeCryptoCRUDAndModelEvents(t *testing.T) {
 	u.acct.pollAllCalendarModelEvents(ctx)
 
 	select {
-	case ev := <-sub.ch:
+	case <-sub.notifyCh:
+		ev, ok := srv.PushHub().drainPending(sub)
+		require.True(t, ok)
 		require.Contains(t, ev.changed, DataTypeCalendarEvent)
 	case <-time.After(2 * time.Second):
 		t.Fatal("expected SSE CalendarEvent change from model event poll")
@@ -795,4 +832,309 @@ func TestJMAPCalendars_SessionProbeCryptoCRUDAndModelEvents(t *testing.T) {
 	_, exists, err := u.acct.store.GetCalendarEvent(ctx, standupID)
 	require.NoError(t, err)
 	require.False(t, exists)
+}
+
+func TestJMAPCalendars_AstraRegressions(t *testing.T) {
+	ctx := t.Context()
+	srv := NewServer(Config{ListenAddr: "127.0.0.1:0", DataDir: t.TempDir()}, async.NoopPanicHandler{})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	u := setupTestUser(t, srv, "user-cal-reg", "alice@example.test", "Alice", "bridge-secret")
+	fakeCal := newFakeCalendarAPI()
+	u.acct.calClient = fakeCal
+
+	callJMAP := func(calls [][]any) Response {
+		t.Helper()
+		resp, out := jmapPost(t, ts.URL+"/jmap/api", u.email, u.bridgePass, map[string]any{
+			"using":       []string{CapCore, CapCalendars},
+			"methodCalls": calls,
+		})
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		return out
+	}
+
+	addrID := "addr-" + u.userID
+	setupReq, err := GenerateCalendarKeySetup(addrID, u.kr)
+	require.NoError(t, err)
+
+	cal, err := fakeCal.CreateCalendar(ctx, ProtonCreateCalendarReq{
+		Name:      "Primary",
+		Color:     "#8080FF",
+		Display:   1,
+		AddressID: addrID,
+	})
+	require.NoError(t, err)
+	require.NoError(t, fakeCal.SetupCalendarKey(ctx, cal.ID, setupReq))
+	fakeCal.defaultCalID = cal.ID
+	require.NoError(t, u.acct.syncCalendars(ctx))
+
+	// #7: CalendarEvent/set with sendSchedulingMessages: true must fail with forbidden before mutating.
+	schedResp := callJMAP([][]any{
+		{"CalendarEvent/set", map[string]any{
+			"accountId":              u.userID,
+			"sendSchedulingMessages": true,
+			"create": map[string]any{
+				"s1": map[string]any{
+					"@type":       "Event",
+					"version":     "2.0",
+					"calendarIds": map[string]bool{cal.ID: true},
+					"title":       "Should Not Be Created",
+					"start":       "2026-06-01T10:00:00",
+					"timeZone":    "America/New_York",
+					"duration":    "PT30M",
+				},
+			},
+		}, "sched0"},
+	})
+	require.Equal(t, "error", schedResp.MethodResponses[0].Name)
+	var schedErr MethodError
+	require.NoError(t, json.Unmarshal(schedResp.MethodResponses[0].Args, &schedErr))
+	require.Equal(t, "forbidden", schedErr.Type)
+	require.Empty(t, fakeCal.events[cal.ID])
+
+	// #8 & #9: Create a recurring event, then edit a single occurrence via recurrenceOverrides,
+	// verifying a detached Proton RECURRENCE-ID child event is persisted and master updates omit replacement SharedKeyPacket!
+	crResp := callJMAP([][]any{
+		{"CalendarEvent/set", map[string]any{
+			"accountId": u.userID,
+			"create": map[string]any{
+				"r1": map[string]any{
+					"@type":       "Event",
+					"version":     "2.0",
+					"uid":         "series-1@example.test",
+					"calendarIds": map[string]bool{cal.ID: true},
+					"title":       "Team Sync",
+					"start":       "2026-06-01T10:00:00",
+					"timeZone":    "America/New_York",
+					"duration":    "PT30M",
+					"recurrenceRule": map[string]any{
+						"@type":     "RecurrenceRule",
+						"frequency": "weekly",
+					},
+				},
+				"r2": map[string]any{
+					"@type":       "Event",
+					"version":     "2.0",
+					"uid":         "standalone-2@example.test",
+					"calendarIds": map[string]bool{cal.ID: true},
+					"title":       "Second Event",
+					"start":       "2026-06-02T14:00:00",
+					"timeZone":    "America/New_York",
+					"duration":    "PT1H",
+				},
+			},
+		}, "cr0"},
+	})
+	var crSet struct {
+		Created map[string]map[string]any `json:"created"`
+	}
+	require.NoError(t, json.Unmarshal(crResp.MethodResponses[0].Args, &crSet))
+	master1ID := crSet.Created["r1"]["id"].(string)
+	master2ID := crSet.Created["r2"]["id"].(string)
+
+	fakeCal.mu.Lock()
+	fakeCal.lastSyncReqs = nil
+	fakeCal.mu.Unlock()
+
+	ovResp := callJMAP([][]any{
+		{"CalendarEvent/set", map[string]any{
+			"accountId": u.userID,
+			"update": map[string]any{
+				master1ID: map[string]any{
+					"recurrenceOverrides/2026-06-08T10:00:00": map[string]any{
+						"title": "Moved Team Sync",
+						"start": "2026-06-08T11:30:00",
+					},
+				},
+			},
+		}, "ov0"},
+		{"CalendarEvent/get", map[string]any{
+			"accountId": u.userID,
+			"ids":       []string{master1ID},
+		}, "get0"},
+	})
+	var ovSet struct {
+		NotUpdated map[string]SetError `json:"notUpdated"`
+	}
+	require.NoError(t, json.Unmarshal(ovResp.MethodResponses[0].Args, &ovSet))
+	require.Empty(t, ovSet.NotUpdated)
+
+	// #9: Master update reused the existing shared session key (did NOT emit replacement SharedKeyPacket).
+	fakeCal.mu.Lock()
+	require.GreaterOrEqual(t, len(fakeCal.lastSyncReqs), 2)
+	masterUpdateAct := fakeCal.lastSyncReqs[0].Events[0]
+	require.Equal(t, master1ID, masterUpdateAct.ID)
+	require.Empty(t, masterUpdateAct.Event.SharedKeyPacket, "master update must reuse existing session key without replacement SharedKeyPacket")
+	fakeCal.mu.Unlock()
+
+	// Verify override survived round-trip into Proton and CalendarEvent/get!
+	var gotAfterOv struct {
+		List []map[string]any `json:"list"`
+	}
+	require.NoError(t, json.Unmarshal(ovResp.MethodResponses[1].Args, &gotAfterOv))
+	require.Len(t, gotAfterOv.List, 1)
+	ovMap := gotAfterOv.List[0]["recurrenceOverrides"].(map[string]any)
+	occ := ovMap["2026-06-08T10:00:00"].(map[string]any)
+	require.Equal(t, "Moved Team Sync", occ["title"])
+	require.Equal(t, "2026-06-08T11:30:00", occ["start"])
+
+	overrides, err := u.acct.store.GetCalendarEventOverrides(ctx, cal.ID, "series-1@example.test")
+	require.NoError(t, err)
+	require.Len(t, overrides, 1)
+	child1ID := overrides[0].ID
+
+	// #9b: Corrupting an event's stored SharedKeyPacket causes update to fail instead of minting a new key.
+	corruptRec, found, err := u.acct.store.GetCalendarEvent(ctx, master2ID)
+	require.NoError(t, err)
+	require.True(t, found)
+	corruptRec.SharedKeyPacket = base64.StdEncoding.EncodeToString([]byte("corrupt-key-packet"))
+	corruptRec.AddressKeyPacket = ""
+	_, _, err = u.acct.store.UpsertCalendarEvent(ctx, corruptRec)
+	require.NoError(t, err)
+
+	badKeyResp := callJMAP([][]any{
+		{"CalendarEvent/set", map[string]any{
+			"accountId": u.userID,
+			"update": map[string]any{
+				master2ID: map[string]any{"title": "Should Fail Unwrap"},
+			},
+		}, "bk0"},
+	})
+	var badKeySet struct {
+		NotUpdated map[string]SetError `json:"notUpdated"`
+	}
+	require.NoError(t, json.Unmarshal(badKeyResp.MethodResponses[0].Args, &badKeySet))
+	require.Equal(t, "serverFail", badKeySet.NotUpdated[master2ID].Type)
+
+	// #3: Destroying a populated calendar with onDestroyRemoveEvents: false returns calendarHasEvent!
+	calDelBlocked := callJMAP([][]any{
+		{"Calendar/set", map[string]any{
+			"accountId":             u.userID,
+			"destroy":               []string{cal.ID},
+			"onDestroyRemoveEvents": false,
+		}, "cd0"},
+	})
+	var cdBlocked struct {
+		Destroyed    []string            `json:"destroyed"`
+		NotDestroyed map[string]SetError `json:"notDestroyed"`
+	}
+	require.NoError(t, json.Unmarshal(calDelBlocked.MethodResponses[0].Args, &cdBlocked))
+	require.Empty(t, cdBlocked.Destroyed)
+	require.Equal(t, "calendarHasEvent", cdBlocked.NotDestroyed[cal.ID].Type)
+
+	// #16: Batch destroy [master1 (with 1 child override), master2] where child1 AND master2 fail:
+	// master2's error (at action index 2!) must map to master2, master1 must succeed, and failed child1 must NOT be tombstoned!
+	fakeCal.mu.Lock()
+	fakeCal.failDeleteIDs[child1ID] = "child delete denied"
+	fakeCal.failDeleteIDs[master2ID] = "master2 delete denied"
+	fakeCal.mu.Unlock()
+
+	batchDelResp := callJMAP([][]any{
+		{"CalendarEvent/set", map[string]any{
+			"accountId": u.userID,
+			"destroy":   []string{master1ID, master2ID},
+		}, "bd0"},
+	})
+	var bdSet struct {
+		Destroyed    []string            `json:"destroyed"`
+		NotDestroyed map[string]SetError `json:"notDestroyed"`
+	}
+	require.NoError(t, json.Unmarshal(batchDelResp.MethodResponses[0].Args, &bdSet))
+	require.Equal(t, []string{master1ID}, bdSet.Destroyed)
+	require.Contains(t, bdSet.NotDestroyed, master2ID)
+	require.Equal(t, "master2 delete denied", bdSet.NotDestroyed[master2ID].Description)
+
+	// Failed child1 must NOT have been soft-deleted locally!
+	stillChildren, err := u.acct.store.GetCalendarEventOverrides(ctx, cal.ID, "series-1@example.test")
+	require.NoError(t, err)
+	require.Len(t, stillChildren, 1)
+	require.Equal(t, child1ID, stillChildren[0].ID)
+
+	// #15: Calendar model-event polling must NOT advance cursor when GetCalendarEvent fails transiently.
+	calRec, found, err := u.acct.store.GetCalendar(ctx, cal.ID)
+	require.NoError(t, err)
+	require.True(t, found)
+	oldCursor := calRec.ModelEventID
+	require.NotEmpty(t, oldCursor)
+
+	fakeCal.mu.Lock()
+	fakeCal.events[cal.ID]["ev-transient"] = ProtonCalendarEvent{
+		ID:         "ev-transient",
+		CalendarID: cal.ID,
+		UID:        "transient@example.test",
+		StartTime:  time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC).Unix(),
+		EndTime:    time.Date(2026, 7, 1, 11, 0, 0, 0, time.UTC).Unix(),
+		SharedEvents: []ProtonCalendarEventPart{{
+			Type: ProtonCalCardClear,
+			Data: wrapProtonVEvent([]string{
+				"UID:transient@example.test",
+				"DTSTART:20260701T100000Z",
+				"DTEND:20260701T110000Z",
+				"SUMMARY:Recovered Event",
+			}),
+		}},
+	}
+	fakeCal.failGetEventIDs["ev-transient"] = errors.New("503 temporary outage")
+	fakeCal.pendingEvs[cal.ID] = []ProtonCalendarModelEvent{{
+		CalendarModelEventID: "me-after-transient",
+		CalendarEvents: []struct {
+			ID     string               `json:"ID"`
+			Action int                  `json:"Action"`
+			Event  *ProtonCalendarEvent `json:"Event,omitempty"`
+		}{{ID: "ev-transient", Action: int(proton.EventCreate)}},
+	}}
+	fakeCal.mu.Unlock()
+
+	u.acct.pollAllCalendarModelEvents(ctx)
+	calAfterFail, _, err := u.acct.store.GetCalendar(ctx, cal.ID)
+	require.NoError(t, err)
+	require.Equal(t, oldCursor, calAfterFail.ModelEventID, "poll cursor must not advance past failed event fetch")
+
+	// Clear transient failure and retry poll -> event is stored and cursor advances!
+	fakeCal.mu.Lock()
+	delete(fakeCal.failGetEventIDs, "ev-transient")
+	fakeCal.pendingEvs[cal.ID] = []ProtonCalendarModelEvent{{
+		CalendarModelEventID: "me-after-transient",
+		CalendarEvents: []struct {
+			ID     string               `json:"ID"`
+			Action int                  `json:"Action"`
+			Event  *ProtonCalendarEvent `json:"Event,omitempty"`
+		}{{ID: "ev-transient", Action: int(proton.EventCreate)}},
+	}}
+	fakeCal.mu.Unlock()
+
+	u.acct.pollAllCalendarModelEvents(ctx)
+	calAfterOK, _, err := u.acct.store.GetCalendar(ctx, cal.ID)
+	require.NoError(t, err)
+	require.Equal(t, "me-after-transient", calAfterOK.ModelEventID)
+	_, ok, err := u.acct.store.GetCalendarEvent(ctx, "ev-transient")
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	// #15b: If model_event_id is empty, pollAllCalendarModelEvents retries ListCalendarEvents instead of skipping to latest!
+	require.NoError(t, u.acct.store.SetCalendarModelEventID(ctx, cal.ID, ""))
+	fakeCal.mu.Lock()
+	prevListCalls := fakeCal.listCalls
+	fakeCal.mu.Unlock()
+	u.acct.pollAllCalendarModelEvents(ctx)
+	fakeCal.mu.Lock()
+	require.Greater(t, fakeCal.listCalls, prevListCalls, "empty model_event_id must retry full event listing")
+	fakeCal.mu.Unlock()
+
+	// #3b: Destroying calendar with onDestroyRemoveEvents: true succeeds!
+	calDelOK := callJMAP([][]any{
+		{"Calendar/set", map[string]any{
+			"accountId":             u.userID,
+			"destroy":               []string{cal.ID},
+			"onDestroyRemoveEvents": true,
+		}, "cd1"},
+	})
+	var cdOK struct {
+		Destroyed    []string            `json:"destroyed"`
+		NotDestroyed map[string]SetError `json:"notDestroyed"`
+	}
+	require.NoError(t, json.Unmarshal(calDelOK.MethodResponses[0].Args, &cdOK))
+	require.Empty(t, cdOK.NotDestroyed)
+	require.Equal(t, []string{cal.ID}, cdOK.Destroyed)
 }

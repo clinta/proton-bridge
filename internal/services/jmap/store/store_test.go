@@ -47,9 +47,10 @@ func TestStoreMailboxesAndChanges(t *testing.T) {
 		{ID: "label-1", Name: "Urgent", Type: proton.LabelTypeLabel},
 	}
 
-	changed, state1, err := st.SyncMailboxes(ctx, labels)
+	ct1, err := st.SyncMailboxes(ctx, labels)
 	require.NoError(t, err)
-	require.True(t, changed)
+	state1 := ct1["Mailbox"]
+	require.NotEmpty(t, state1)
 	require.NotEqual(t, initialState, state1)
 
 	mboxes, notFound, _, err := st.GetMailboxes(ctx, nil, false)
@@ -77,8 +78,9 @@ func TestStoreMailboxesAndChanges(t *testing.T) {
 	// Created then destroyed within the same window cancels out.
 	_, _, err = st.UpsertMailbox(ctx, proton.Label{ID: "temp-1", Name: "Temp", Type: proton.LabelTypeFolder})
 	require.NoError(t, err)
-	_, state3, err := st.DeleteMailbox(ctx, "temp-1")
+	ct3, err := st.DeleteMailbox(ctx, "temp-1")
 	require.NoError(t, err)
+	state3 := ct3["Mailbox"]
 
 	delta, err := st.GetChanges(ctx, "Mailbox", state1, 100)
 	require.NoError(t, err)
@@ -94,7 +96,7 @@ func TestStoreFullHistoryFTS5AndQueries(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = st.Close() }()
 
-	_, _, err = st.SyncMailboxes(ctx, []proton.Label{
+	_, err = st.SyncMailboxes(ctx, []proton.Label{
 		{ID: proton.InboxLabel, Name: "Inbox", Type: proton.LabelTypeSystem},
 		{ID: proton.ArchiveLabel, Name: "Archive", Type: proton.LabelTypeSystem},
 		{ID: proton.TrashLabel, Name: "Trash", Type: proton.LabelTypeSystem},

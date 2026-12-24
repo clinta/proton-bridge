@@ -879,15 +879,18 @@ type ProtonEventPlainParts struct {
 }
 
 // EncryptCalendarEventParts signs and encrypts split VEVENT parts into a ProtonSyncEventData payload.
-// On updates, pass existingSharedKP/existingCalKP (base64 key packets stored from the event) so
-// Proton reuses the existing session key without sending new key packets.
+// On updates (isUpdate=true), existingAddrKP/existingSharedKP/existingCalKP are decrypted to reuse
+// Proton's existing session keys without sending replacement key packets, and an unwrap failure
+// returns an error rather than silently minting a new key.
 func EncryptCalendarEventParts(
 	parts ProtonEventPlainParts,
 	calKR *crypto.KeyRing,
 	calPrimaryKR *crypto.KeyRing,
 	addrSignKR *crypto.KeyRing,
+	existingAddrKP string,
 	existingSharedKP string,
 	existingCalKP string,
+	isUpdate bool,
 ) (*ProtonSyncEventData, error) {
 	signKR, err := addrSignKR.FirstKey()
 	if err != nil {
@@ -895,18 +898,26 @@ func EncryptCalendarEventParts(
 	}
 
 	var (
-		sharedSK     *crypto.SessionKey
-		sharedKPB64  string
-		calSK        *crypto.SessionKey
-		calKPB64     string
+		sharedSK    *crypto.SessionKey
+		sharedKPB64 string
+		calSK       *crypto.SessionKey
+		calKPB64    string
 	)
 
-	if existingSharedKP != "" && calKR != nil {
-		if kp, err := base64.StdEncoding.DecodeString(existingSharedKP); err == nil {
+	if existingAddrKP != "" && addrSignKR != nil {
+		if kp, decErr := base64.StdEncoding.DecodeString(existingAddrKP); decErr == nil {
+			sharedSK, _ = addrSignKR.DecryptSessionKey(kp)
+		}
+	}
+	if sharedSK == nil && existingSharedKP != "" && calKR != nil {
+		if kp, decErr := base64.StdEncoding.DecodeString(existingSharedKP); decErr == nil {
 			sharedSK, _ = calKR.DecryptSessionKey(kp)
 		}
 	}
 	if sharedSK == nil {
+		if isUpdate && (existingAddrKP != "" || existingSharedKP != "") {
+			return nil, errors.New("cannot update calendar event: failed to unwrap existing shared session key")
+		}
 		sharedSK, err = crypto.GenerateSessionKey()
 		if err != nil {
 			return nil, err
@@ -922,11 +933,14 @@ func EncryptCalendarEventParts(
 
 	if parts.CalendarEncrypted != "" {
 		if existingCalKP != "" && calKR != nil {
-			if kp, err := base64.StdEncoding.DecodeString(existingCalKP); err == nil {
+			if kp, decErr := base64.StdEncoding.DecodeString(existingCalKP); decErr == nil {
 				calSK, _ = calKR.DecryptSessionKey(kp)
 			}
 		}
 		if calSK == nil {
+			if isUpdate && existingCalKP != "" {
+				return nil, errors.New("cannot update calendar event: failed to unwrap existing calendar session key")
+			}
 			calSK, err = crypto.GenerateSessionKey()
 			if err != nil {
 				return nil, err

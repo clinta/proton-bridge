@@ -301,6 +301,10 @@ func (bridge *Bridge) DeleteUser(ctx context.Context, userID string) error {
 			return fmt.Errorf("failed to delete use sync config")
 		}
 
+		if err := bridge.jmapServer.DeleteUserData(userID); err != nil {
+			logUser.WithError(err).Warn("Failed to delete JMAP user cache data")
+		}
+
 		if err := bridge.vault.DeleteUser(userID); err != nil {
 			logUser.WithError(err).Error("Failed to delete vault user")
 		}

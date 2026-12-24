@@ -340,6 +340,11 @@ func (a *AccountService) handleEmailSubmissionSet(ctx context.Context, rawArgs j
 		return nil, mErr
 	}
 
+	// Serialize account submissions from ifInState check through SaveSubmission so concurrent
+	// requests cannot both validate the same oldState and send duplicate messages.
+	a.submissionMu.Lock()
+	defer a.submissionMu.Unlock()
+
 	oldState, err := a.store.State(ctx, DataTypeEmailSubmission)
 	if err != nil {
 		return nil, newMethodError("serverFail", err.Error())
@@ -403,7 +408,8 @@ func (a *AccountService) handleEmailSubmissionSet(ctx context.Context, rawArgs j
 
 		fromEmail := fromAddr.Email
 		var envTo []string
-		if spec.Envelope != nil {
+		explicitEnvelope := spec.Envelope != nil
+		if explicitEnvelope {
 			if spec.Envelope.MailFrom != nil && spec.Envelope.MailFrom.Email != "" {
 				if addr, err := idState.GetAddr(spec.Envelope.MailFrom.Email); err != nil || !bool(addr.Send) || addr.Status != proton.AddressStatusEnabled {
 					notCreated[clientID] = SetError{Type: "forbiddenMailFrom", Description: "envelope mailFrom not permitted"}
@@ -415,6 +421,14 @@ func (a *AccountService) handleEmailSubmissionSet(ctx context.Context, rawArgs j
 				if rcpt.Email != "" {
 					envTo = append(envTo, rcpt.Email)
 				}
+			}
+			if len(envTo) == 0 {
+				notCreated[clientID] = SetError{
+					Type:        "noRecipients",
+					Properties:  []string{"envelope"},
+					Description: "explicit envelope has no rcptTo recipients",
+				}
+				continue
 			}
 		}
 
@@ -437,9 +451,9 @@ func (a *AccountService) handleEmailSubmissionSet(ctx context.Context, rawArgs j
 			extraSentID string
 		)
 		if emailRec.IsDraft {
-			sentMsg, err = a.sender.SendExistingDraft(ctx, idState, a.keyPassProvider.KeyPass(), emailID, fromEmail, envTo, rawRFC822)
+			sentMsg, err = a.sender.SendExistingDraft(ctx, idState, a.keyPassProvider.KeyPass(), emailID, fromEmail, envTo, explicitEnvelope, rawRFC822)
 		} else {
-			sentMsg, err = a.sender.SendRawMessage(ctx, idState, a.keyPassProvider.KeyPass(), addrMode, authAddrIDFromContext(ctx), fromEmail, envTo, rawRFC822)
+			sentMsg, err = a.sender.SendRawMessage(ctx, idState, a.keyPassProvider.KeyPass(), addrMode, authAddrIDFromContext(ctx), fromEmail, envTo, explicitEnvelope, rawRFC822)
 			if err == nil && sentMsg.ID != "" && sentMsg.ID != emailID {
 				extraSentID = sentMsg.ID
 			}

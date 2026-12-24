@@ -187,33 +187,35 @@ func MailboxFromLabel(l proton.Label) (MailboxRecord, bool) {
 	return rec, true
 }
 
-// SyncMailboxes reconciles the full label list into the mailboxes table and returns whether anything changed.
-func (s *Store) SyncMailboxes(ctx context.Context, labels []proton.Label) (changed bool, state string, err error) {
+// SyncMailboxes reconciles the full label list into the mailboxes table and returns changed DataType -> state map.
+func (s *Store) SyncMailboxes(ctx context.Context, labels []proton.Label) (changedTypes map[string]string, err error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, "", err
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	existing := make(map[string]MailboxRecord)
 	rows, err := tx.QueryContext(ctx, `SELECT id, parent_id, name, role, label_type, color, sort_order FROM mailboxes WHERE deleted = 0`)
 	if err != nil {
-		return false, "", err
+		return nil, err
 	}
 	for rows.Next() {
 		var r MailboxRecord
 		if err := rows.Scan(&r.ID, &r.ParentID, &r.Name, &r.Role, &r.LabelType, &r.Color, &r.SortOrder); err != nil {
 			_ = rows.Close()
-			return false, "", err
+			return nil, err
 		}
 		existing[r.ID] = r
 	}
 	_ = rows.Close()
 
 	seen := make(map[string]struct{}, len(labels))
+	changedTypes = make(map[string]string)
+
 	for _, l := range labels {
 		rec, ok := MailboxFromLabel(l)
 		if !ok {
@@ -230,24 +232,26 @@ func (s *Store) SyncMailboxes(ctx context.Context, labels []proton.Label) (chang
 				 label_type=excluded.label_type, color=excluded.color, sort_order=excluded.sort_order, deleted=0`,
 				rec.ID, rec.ParentID, rec.Name, rec.Role, rec.LabelType, rec.Color, rec.SortOrder,
 			); err != nil {
-				return false, "", err
+				return nil, err
 			}
-			if _, err := s.recordChangeTx(ctx, tx, "Mailbox", rec.ID, "created"); err != nil {
-				return false, "", err
+			seq, err := s.recordChangeTx(ctx, tx, "Mailbox", rec.ID, "created")
+			if err != nil {
+				return nil, err
 			}
-			changed = true
+			changedTypes["Mailbox"] = s.FormatState(seq)
 		} else if prev.ParentID != rec.ParentID || prev.Name != rec.Name || prev.Role != rec.Role ||
 			prev.LabelType != rec.LabelType || prev.Color != rec.Color || prev.SortOrder != rec.SortOrder {
 			if _, err := tx.ExecContext(ctx,
 				`UPDATE mailboxes SET parent_id=?, name=?, role=?, label_type=?, color=?, sort_order=?, deleted=0 WHERE id=?`,
 				rec.ParentID, rec.Name, rec.Role, rec.LabelType, rec.Color, rec.SortOrder, rec.ID,
 			); err != nil {
-				return false, "", err
+				return nil, err
 			}
-			if _, err := s.recordChangeTx(ctx, tx, "Mailbox", rec.ID, "updated"); err != nil {
-				return false, "", err
+			seq, err := s.recordChangeTx(ctx, tx, "Mailbox", rec.ID, "updated")
+			if err != nil {
+				return nil, err
 			}
-			changed = true
+			changedTypes["Mailbox"] = s.FormatState(seq)
 		}
 	}
 
@@ -256,23 +260,27 @@ func (s *Store) SyncMailboxes(ctx context.Context, labels []proton.Label) (chang
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE mailboxes SET deleted = 1 WHERE id = ?`, id); err != nil {
-			return false, "", err
+			return nil, err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM email_mailboxes WHERE mailbox_id = ?`, id); err != nil {
-			return false, "", err
+		emailSeq, err := s.removeMailboxEmailsTx(ctx, tx, id)
+		if err != nil {
+			return nil, err
 		}
-		if _, err := s.recordChangeTx(ctx, tx, "Mailbox", id, "destroyed"); err != nil {
-			return false, "", err
+		if emailSeq > 0 {
+			changedTypes["Email"] = s.FormatState(emailSeq)
 		}
-		changed = true
+		seq, err := s.recordChangeTx(ctx, tx, "Mailbox", id, "destroyed")
+		if err != nil {
+			return nil, err
+		}
+		changedTypes["Mailbox"] = s.FormatState(seq)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return false, "", err
+		return nil, err
 	}
 
-	st, err := s.State(ctx, "Mailbox")
-	return changed, st, err
+	return changedTypes, nil
 }
 
 // UpsertMailbox creates or updates a single mailbox from a Proton label.
@@ -322,41 +330,84 @@ func (s *Store) UpsertMailbox(ctx context.Context, l proton.Label) (bool, string
 	return true, s.FormatState(seq), nil
 }
 
-// DeleteMailbox marks a mailbox deleted and removes email memberships.
-func (s *Store) DeleteMailbox(ctx context.Context, id string) (bool, string, error) {
+// DeleteMailbox marks a mailbox deleted, removes email memberships, and advances Email state
+// for every surviving email whose mailboxIds changed.
+func (s *Store) DeleteMailbox(ctx context.Context, id string) (map[string]string, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, "", err
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	res, err := tx.ExecContext(ctx, `UPDATE mailboxes SET deleted = 1 WHERE id = ? AND deleted = 0`, id)
 	if err != nil {
-		return false, "", err
+		return nil, err
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
 		_ = tx.Rollback()
-		st, err := s.State(ctx, "Mailbox")
-		return false, st, err
+		return nil, nil
 	}
 
-	if _, err := tx.ExecContext(ctx, `DELETE FROM email_mailboxes WHERE mailbox_id = ?`, id); err != nil {
-		return false, "", err
+	changedTypes := make(map[string]string)
+	emailSeq, err := s.removeMailboxEmailsTx(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if emailSeq > 0 {
+		changedTypes["Email"] = s.FormatState(emailSeq)
 	}
 
 	seq, err := s.recordChangeTx(ctx, tx, "Mailbox", id, "destroyed")
 	if err != nil {
-		return false, "", err
+		return nil, err
 	}
+	changedTypes["Mailbox"] = s.FormatState(seq)
 
 	if err := tx.Commit(); err != nil {
-		return false, "", err
+		return nil, err
 	}
-	return true, s.FormatState(seq), nil
+	return changedTypes, nil
+}
+
+func (s *Store) removeMailboxEmailsTx(ctx context.Context, tx *sql.Tx, mailboxID string) (int64, error) {
+	rows, err := tx.QueryContext(ctx,
+		`SELECT em.email_id FROM email_mailboxes em JOIN emails e ON e.id = em.email_id WHERE em.mailbox_id = ? AND e.deleted = 0`,
+		mailboxID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	var affected []string
+	for rows.Next() {
+		var eid string
+		if err := rows.Scan(&eid); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		affected = append(affected, eid)
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM email_mailboxes WHERE mailbox_id = ?`, mailboxID); err != nil {
+		return 0, err
+	}
+
+	var lastEmailSeq int64
+	for _, eid := range affected {
+		seq, err := s.recordChangeTx(ctx, tx, "Email", eid, "updated")
+		if err != nil {
+			return 0, err
+		}
+		lastEmailSeq = seq
+	}
+	return lastEmailSeq, nil
 }
 
 // GetMailboxes returns mailboxes (all non-deleted when ids is nil) with live counts.
@@ -739,6 +790,13 @@ func (s *Store) upsertEmailMetadataTx(ctx context.Context, tx *sql.Tx, rec Email
 
 	if !metaChanged {
 		return nil, nil
+	}
+
+	// If an existing draft changed on Proton (e.g. edited offline on webmail while Bridge was stopped),
+	// invalidate its cached body & raw draft file so submission never sends stale cached RFC 822 bytes.
+	if !isNew && (rec.IsDraft || prevIsDraft == 1) && (prevSubject != rec.Subject || prevSize != rec.Size || prevIsDraft != draftInt || invalidateBody) {
+		invalidateBody = true
+		s.DeleteDraftRaw(rec.ID)
 	}
 
 	senderJSON := mustJSON(rec.Sender)

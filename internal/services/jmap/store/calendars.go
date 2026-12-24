@@ -436,6 +436,16 @@ func (s *Store) GetCalendar(ctx context.Context, id string) (CalendarRecord, boo
 	return list[0], true, nil
 }
 
+// CountCalendarEvents returns the number of active events stored in calendarID.
+func (s *Store) CountCalendarEvents(ctx context.Context, calendarID string) (int, error) {
+	var count int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM calendar_events WHERE deleted = 0 AND calendar_id = ?`,
+		calendarID,
+	).Scan(&count)
+	return count, err
+}
+
 // UpsertCalendarEvent inserts or updates a calendar event (master, standalone, or single-edit override).
 // If rec is a single-edit override (RecurrenceID != nil) and a master event exists for (calendar_id, uid),
 // the master event's JMAP change is recorded as "updated" so clients re-fetch the folded recurrenceOverrides.
