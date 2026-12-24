@@ -75,7 +75,56 @@ func (s *Store) QueryEmails(ctx context.Context, p EmailQueryParams) (QueryResul
 
 	orderBy := buildEmailOrderBy(p.Sort)
 
-	// Fetch ordered matching IDs (and thread_id if collapsing threads).
+	// Fast SQL LIMIT/OFFSET path when not collapsing threads or anchoring/negative-positioning.
+	// Uses idx_emails_received directly instead of scanning all matching rows into Go memory on every page.
+	if !p.CollapseThreads && p.Anchor == "" && p.Position >= 0 {
+		var totalPtr *int
+		if p.CalculateTotal {
+			var total int
+			if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM emails e WHERE "+whereClause, args...).Scan(&total); err != nil {
+				return QueryResult{}, fmt.Errorf("email query count failed: %w", err)
+			}
+			totalPtr = &total
+		}
+
+		paged := make([]string, 0)
+		if p.Limit == nil || *p.Limit > 0 {
+			limitVal := -1
+			if p.Limit != nil {
+				limitVal = *p.Limit
+			}
+			pageArgs := append(append([]any(nil), args...), limitVal, p.Position)
+			rows, err := s.db.QueryContext(ctx,
+				"SELECT e.id FROM emails e WHERE "+whereClause+" ORDER BY "+orderBy+" LIMIT ? OFFSET ?",
+				pageArgs...,
+			)
+			if err != nil {
+				return QueryResult{}, fmt.Errorf("email query failed: %w", err)
+			}
+			defer func() { _ = rows.Close() }()
+
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					return QueryResult{}, err
+				}
+				paged = append(paged, id)
+			}
+			if err := rows.Err(); err != nil {
+				return QueryResult{}, err
+			}
+		}
+
+		return QueryResult{
+			QueryState:          state,
+			CanCalculateChanges: false,
+			Position:            p.Position,
+			IDs:                 paged,
+			Total:               totalPtr,
+		}, nil
+	}
+
+	// Fallback full scan path for collapseThreads, anchor positioning, or negative positions.
 	var querySQL string
 	if p.CollapseThreads {
 		querySQL = "SELECT e.id, e.thread_id FROM emails e WHERE " + whereClause + " ORDER BY " + orderBy

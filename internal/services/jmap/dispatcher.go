@@ -116,12 +116,26 @@ func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, acct *Account
 	for _, call := range req.MethodCalls {
 		resolvedArgs, refErr := resolveResultReferences(call.Args, responses)
 		if refErr != nil {
+			s.log.WithFields(map[string]any{
+				"user":   acct.AccountID(),
+				"method": call.Name,
+				"callId": call.CallID,
+				"type":   refErr.Type,
+				"desc":   refErr.Description,
+			}).Warn("JMAP result reference error")
 			responses = append(responses, errorInvocation(call.CallID, refErr))
 			continue
 		}
 
 		resInvs, mErr := s.dispatchMethod(ctx, acct, usingSet, call.Name, resolvedArgs, call.CallID, createdIDs)
 		if mErr != nil {
+			s.log.WithFields(map[string]any{
+				"user":   acct.AccountID(),
+				"method": call.Name,
+				"callId": call.CallID,
+				"type":   mErr.Type,
+				"desc":   mErr.Description,
+			}).Warn("JMAP method error")
 			responses = append(responses, errorInvocation(call.CallID, mErr))
 			continue
 		}

@@ -34,7 +34,7 @@ import (
 )
 
 const (
-	schemaVersion       = "1"
+	schemaVersion       = "2"
 	maxRetainedChanges  = 50000
 	defaultBlobCacheMax = 512 * 1024 * 1024
 )
@@ -162,6 +162,39 @@ func (s *Store) initSchema() error {
 		}
 	} else if err != nil {
 		return fmt.Errorf("read jmap epoch: %w", err)
+	}
+
+	// Schema v2 aligns FTS5 rowids 1:1 with parent table rowids so FTS updates/deletes
+	// run in O(log N) via WHERE rowid = ? instead of O(N) full-table scans on unindexed IDs.
+	var curVer string
+	_ = s.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVer)
+	if curVer != schemaVersion {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return fmt.Errorf("begin fts rowid migration: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		stmts := []string{
+			`DELETE FROM emails_fts`,
+			`INSERT INTO emails_fts(rowid, email_id, subject, from_text, to_text, cc_text, bcc_text, body_text)
+			 SELECT rowid, id, subject, from_search, to_search, cc_search, bcc_search, body_text FROM emails WHERE deleted = 0`,
+			`DELETE FROM contacts_fts`,
+			`INSERT INTO contacts_fts(rowid, contact_id, name, emails_text, phones_text, org_text, card_text)
+			 SELECT rowid, id, name, emails_text, phones_text, org_text, card_text FROM contacts WHERE deleted = 0`,
+			`DELETE FROM calendar_events_fts`,
+			`INSERT INTO calendar_events_fts(rowid, event_id, title, description, location, participants_text)
+			 SELECT rowid, id, title, description, location, participants_text FROM calendar_events WHERE deleted = 0 AND recurrence_id IS NULL`,
+			`INSERT INTO meta(key, value) VALUES('schema_version', '` + schemaVersion + `') ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		}
+		for _, stmt := range stmts {
+			if _, err := tx.Exec(stmt); err != nil {
+				return fmt.Errorf("migrate jmap schema to v%s: %w", schemaVersion, err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit jmap schema migration: %w", err)
+		}
 	}
 
 	s.epoch = epoch

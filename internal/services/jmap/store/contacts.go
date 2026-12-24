@@ -344,16 +344,20 @@ func (s *Store) SoftDeleteContact(ctx context.Context, id string) (bool, string,
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	res, err := tx.ExecContext(ctx, `UPDATE contacts SET deleted = 1 WHERE id = ? AND deleted = 0`, id)
+	var rowID int64
+	err = tx.QueryRowContext(ctx, `SELECT rowid FROM contacts WHERE id = ? AND deleted = 0`, id).Scan(&rowID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, "", nil
+	}
 	if err != nil {
 		return false, "", err
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return false, "", nil
+
+	if _, err := tx.ExecContext(ctx, `UPDATE contacts SET deleted = 1 WHERE id = ?`, id); err != nil {
+		return false, "", err
 	}
 
-	_, _ = tx.ExecContext(ctx, `DELETE FROM contacts_fts WHERE contact_id = ?`, id)
+	_, _ = tx.ExecContext(ctx, `DELETE FROM contacts_fts WHERE rowid = ?`, rowID)
 	_, _ = tx.ExecContext(ctx, `DELETE FROM contact_photos WHERE contact_id = ?`, id)
 
 	seq, err := s.recordChangeTx(ctx, tx, "ContactCard", id, "destroyed")
@@ -377,19 +381,23 @@ func (s *Store) ReconcileContactIDs(ctx context.Context, liveIDs map[string]stru
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	rows, err := tx.QueryContext(ctx, `SELECT id FROM contacts WHERE deleted = 0`)
+	rows, err := tx.QueryContext(ctx, `SELECT rowid, id FROM contacts WHERE deleted = 0`)
 	if err != nil {
 		return false, "", err
 	}
-	var toDelete []string
+	type delEntry struct {
+		rowID int64
+		id    string
+	}
+	var toDelete []delEntry
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var e delEntry
+		if err := rows.Scan(&e.rowID, &e.id); err != nil {
 			_ = rows.Close()
 			return false, "", err
 		}
-		if _, ok := liveIDs[id]; !ok {
-			toDelete = append(toDelete, id)
+		if _, ok := liveIDs[e.id]; !ok {
+			toDelete = append(toDelete, e)
 		}
 	}
 	_ = rows.Close()
@@ -402,13 +410,13 @@ func (s *Store) ReconcileContactIDs(ctx context.Context, liveIDs map[string]stru
 	}
 
 	var lastSeq int64
-	for _, id := range toDelete {
-		if _, err := tx.ExecContext(ctx, `UPDATE contacts SET deleted = 1 WHERE id = ?`, id); err != nil {
+	for _, e := range toDelete {
+		if _, err := tx.ExecContext(ctx, `UPDATE contacts SET deleted = 1 WHERE id = ?`, e.id); err != nil {
 			return false, "", err
 		}
-		_, _ = tx.ExecContext(ctx, `DELETE FROM contacts_fts WHERE contact_id = ?`, id)
-		_, _ = tx.ExecContext(ctx, `DELETE FROM contact_photos WHERE contact_id = ?`, id)
-		seq, err := s.recordChangeTx(ctx, tx, "ContactCard", id, "destroyed")
+		_, _ = tx.ExecContext(ctx, `DELETE FROM contacts_fts WHERE rowid = ?`, e.rowID)
+		_, _ = tx.ExecContext(ctx, `DELETE FROM contact_photos WHERE contact_id = ?`, e.id)
+		seq, err := s.recordChangeTx(ctx, tx, "ContactCard", e.id, "destroyed")
 		if err != nil {
 			return false, "", err
 		}
@@ -787,12 +795,16 @@ func compileContactSort(sort []Comparator) string {
 }
 
 func (s *Store) upsertContactFTSTx(ctx context.Context, tx *sql.Tx, rec ContactRecord) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM contacts_fts WHERE contact_id = ?`, rec.ID); err != nil {
+	var rowID int64
+	if err := tx.QueryRowContext(ctx, `SELECT rowid FROM contacts WHERE id = ?`, rec.ID).Scan(&rowID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM contacts_fts WHERE rowid = ?`, rowID); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx,
-		`INSERT INTO contacts_fts(contact_id, name, emails_text, phones_text, org_text, card_text) VALUES(?, ?, ?, ?, ?, ?)`,
-		rec.ID, rec.Name, rec.EmailsText, rec.PhonesText, rec.OrgText, rec.CardText,
+		`INSERT INTO contacts_fts(rowid, contact_id, name, emails_text, phones_text, org_text, card_text) VALUES(?, ?, ?, ?, ?, ?, ?)`,
+		rowID, rec.ID, rec.Name, rec.EmailsText, rec.PhonesText, rec.OrgText, rec.CardText,
 	)
 	return err
 }

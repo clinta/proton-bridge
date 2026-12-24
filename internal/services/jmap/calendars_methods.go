@@ -1578,11 +1578,25 @@ func (a *AccountService) buildCalendarRecord(ctx context.Context, pCal ProtonCal
 }
 
 func (a *AccountService) decodeAndStoreProtonEvent(ctx context.Context, cal store.CalendarRecord, ev ProtonCalendarEvent) (store.CalendarEventRecord, error) {
+	return a.decodeAndStoreProtonEventWithAddrKRs(ctx, cal, ev, nil)
+}
+
+// decodeAndStoreProtonEventWithAddrKRs decrypts and stores a Proton calendar event.
+// Address private keyrings are ONLY unlocked when ev.AddressKeyPacket is non-empty;
+// if addrKRCache is non-nil (e.g. across a full calendar sync), unlocked address keyrings
+// are reused across events in the batch instead of re-unlocking per event.
+func (a *AccountService) decodeAndStoreProtonEventWithAddrKRs(
+	ctx context.Context,
+	cal store.CalendarRecord,
+	ev ProtonCalendarEvent,
+	addrKRCache map[string]*crypto.KeyRing,
+) (store.CalendarEventRecord, error) {
 	var (
 		sharedParts   []string
 		calParts      []string
 		attendeeParts []string
 	)
+	needsAddrKey := ev.AddressKeyPacket != nil && *ev.AddressKeyPacket != ""
 	addrID := cal.AddressID
 	if ev.AddressID != nil && *ev.AddressID != "" {
 		addrID = *ev.AddressID
@@ -1592,6 +1606,33 @@ func (a *AccountService) decodeAndStoreProtonEvent(ctx context.Context, cal stor
 		var calKR *crypto.KeyRing
 		if keys != nil {
 			calKR = keys.AllKR
+		}
+		if !needsAddrKey {
+			var err error
+			sharedParts, calParts, attendeeParts, err = DecryptCalendarEventParts(ev, calKR, nil)
+			return err
+		}
+		if addrKRCache != nil {
+			if cachedKR, ok := addrKRCache[addrID]; ok {
+				var err error
+				sharedParts, calParts, attendeeParts, err = DecryptCalendarEventParts(ev, calKR, cachedKR)
+				if err != nil {
+					sharedParts, calParts, attendeeParts, err = DecryptCalendarEventParts(ev, calKR, nil)
+				}
+				return err
+			}
+			if unlockedKR, uErr := a.unlockAddrKR(addrID); uErr == nil {
+				addrKRCache[addrID] = unlockedKR
+				var err error
+				sharedParts, calParts, attendeeParts, err = DecryptCalendarEventParts(ev, calKR, unlockedKR)
+				if err != nil {
+					sharedParts, calParts, attendeeParts, err = DecryptCalendarEventParts(ev, calKR, nil)
+				}
+				return err
+			}
+			var err error
+			sharedParts, calParts, attendeeParts, err = DecryptCalendarEventParts(ev, calKR, nil)
+			return err
 		}
 		err := a.withAddrKR(addrID, func(_, addrKR *crypto.KeyRing) error {
 			var dErr error
@@ -1616,6 +1657,28 @@ func (a *AccountService) decodeAndStoreProtonEvent(ctx context.Context, cal stor
 		return store.CalendarEventRecord{}, err
 	}
 	return rec, nil
+}
+
+func (a *AccountService) unlockAddrKR(addressID string) (*crypto.KeyRing, error) {
+	a.identityMu.RLock()
+	idState := a.identity.Clone()
+	a.identityMu.RUnlock()
+
+	addr, ok := idState.GetAddrByID(addressID)
+	if !ok {
+		var err error
+		addr, err = idState.GetPrimaryAddr()
+		if err != nil {
+			return nil, err
+		}
+	}
+	userKR, err := idState.User.Keys.Unlock(a.keyPassProvider.KeyPass(), nil)
+	if err != nil {
+		return nil, err
+	}
+	defer userKR.ClearPrivateParams()
+
+	return addr.Keys.Unlock(nil, userKR)
 }
 
 func (a *AccountService) syncCalendars(ctx context.Context) error {
@@ -1687,6 +1750,13 @@ func (a *AccountService) syncSingleCalendarEvents(ctx context.Context, cal store
 		return err
 	}
 
+	addrKRCache := make(map[string]*crypto.KeyRing)
+	defer func() {
+		for _, kr := range addrKRCache {
+			kr.ClearPrivateParams()
+		}
+	}()
+
 	liveEventIDs := make(map[string]struct{}, len(events))
 	var firstApplyErr error
 	for _, ev := range events {
@@ -1694,7 +1764,7 @@ func (a *AccountService) syncSingleCalendarEvents(ctx context.Context, cal store
 			return ctx.Err()
 		}
 		liveEventIDs[ev.ID] = struct{}{}
-		if _, err := a.decodeAndStoreProtonEvent(ctx, cal, ev); err != nil {
+		if _, err := a.decodeAndStoreProtonEventWithAddrKRs(ctx, cal, ev, addrKRCache); err != nil {
 			a.log.WithError(err).WithFields(map[string]any{
 				"calendarID": cal.ID,
 				"eventID":    ev.ID,

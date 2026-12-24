@@ -283,20 +283,27 @@ func (s *Store) SoftDeleteCalendar(ctx context.Context, id string) (map[string]s
 	changed := make(map[string]string)
 
 	// Soft-delete events belonging to this calendar.
-	rows, err := tx.QueryContext(ctx, `SELECT id, recurrence_id FROM calendar_events WHERE calendar_id = ? AND deleted = 0`, id)
+	rows, err := tx.QueryContext(ctx, `SELECT rowid, id, recurrence_id FROM calendar_events WHERE calendar_id = ? AND deleted = 0`, id)
 	if err != nil {
 		return nil, err
 	}
-	var evIDs []string
+	type calEvDel struct {
+		rowID int64
+		id    string
+	}
+	var evDel []calEvDel
 	for rows.Next() {
-		var eid string
-		var recID sql.NullInt64
-		if err := rows.Scan(&eid, &recID); err != nil {
+		var (
+			rowID int64
+			eid   string
+			recID sql.NullInt64
+		)
+		if err := rows.Scan(&rowID, &eid, &recID); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
 		if !recID.Valid {
-			evIDs = append(evIDs, eid)
+			evDel = append(evDel, calEvDel{rowID: rowID, id: eid})
 		}
 	}
 	_ = rows.Close()
@@ -304,9 +311,9 @@ func (s *Store) SoftDeleteCalendar(ctx context.Context, id string) (map[string]s
 	if _, err := tx.ExecContext(ctx, `UPDATE calendar_events SET deleted = 1 WHERE calendar_id = ? AND deleted = 0`, id); err != nil {
 		return nil, err
 	}
-	for _, eid := range evIDs {
-		_, _ = tx.ExecContext(ctx, `DELETE FROM calendar_events_fts WHERE event_id = ?`, eid)
-		if seq, err := s.recordChangeTx(ctx, tx, "CalendarEvent", eid, "destroyed"); err == nil {
+	for _, ev := range evDel {
+		_, _ = tx.ExecContext(ctx, `DELETE FROM calendar_events_fts WHERE rowid = ?`, ev.rowID)
+		if seq, err := s.recordChangeTx(ctx, tx, "CalendarEvent", ev.id, "destroyed"); err == nil {
 			changed["CalendarEvent"] = s.FormatState(seq)
 		}
 	}
@@ -566,13 +573,14 @@ func (s *Store) SoftDeleteCalendarEvent(ctx context.Context, id string) (bool, s
 	defer func() { _ = tx.Rollback() }()
 
 	var (
+		rowID int64
 		calID string
 		uid   string
 		recID sql.NullInt64
 	)
 	err = tx.QueryRowContext(ctx,
-		`SELECT calendar_id, uid, recurrence_id FROM calendar_events WHERE id = ? AND deleted = 0`, id,
-	).Scan(&calID, &uid, &recID)
+		`SELECT rowid, calendar_id, uid, recurrence_id FROM calendar_events WHERE id = ? AND deleted = 0`, id,
+	).Scan(&rowID, &calID, &uid, &recID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, "", nil
 	}
@@ -583,7 +591,7 @@ func (s *Store) SoftDeleteCalendarEvent(ctx context.Context, id string) (bool, s
 	if _, err := tx.ExecContext(ctx, `UPDATE calendar_events SET deleted = 1 WHERE id = ?`, id); err != nil {
 		return false, "", err
 	}
-	_, _ = tx.ExecContext(ctx, `DELETE FROM calendar_events_fts WHERE event_id = ?`, id)
+	_, _ = tx.ExecContext(ctx, `DELETE FROM calendar_events_fts WHERE rowid = ?`, rowID)
 
 	targetID := id
 	action := "destroyed"
@@ -988,12 +996,16 @@ func compileCalendarEventSort(sort []Comparator) string {
 }
 
 func (s *Store) upsertCalendarEventFTSTx(ctx context.Context, tx *sql.Tx, rec CalendarEventRecord) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM calendar_events_fts WHERE event_id = ?`, rec.ID); err != nil {
+	var rowID int64
+	if err := tx.QueryRowContext(ctx, `SELECT rowid FROM calendar_events WHERE id = ?`, rec.ID).Scan(&rowID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM calendar_events_fts WHERE rowid = ?`, rowID); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx,
-		`INSERT INTO calendar_events_fts(event_id, title, description, location, participants_text) VALUES(?, ?, ?, ?, ?)`,
-		rec.ID, rec.Title, rec.Description, rec.Location, rec.ParticipantsText,
+		`INSERT INTO calendar_events_fts(rowid, event_id, title, description, location, participants_text) VALUES(?, ?, ?, ?, ?, ?)`,
+		rowID, rec.ID, rec.Title, rec.Description, rec.Location, rec.ParticipantsText,
 	)
 	return err
 }

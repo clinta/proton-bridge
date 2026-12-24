@@ -1027,8 +1027,11 @@ func (s *Store) SoftDeleteEmail(ctx context.Context, emailID string) (map[string
 }
 
 func (s *Store) softDeleteEmailTx(ctx context.Context, tx *sql.Tx, emailID string) (map[string]string, error) {
-	var threadID string
-	err := tx.QueryRowContext(ctx, `SELECT thread_id FROM emails WHERE id = ? AND deleted = 0`, emailID).Scan(&threadID)
+	var (
+		rowID    int64
+		threadID string
+	)
+	err := tx.QueryRowContext(ctx, `SELECT rowid, thread_id FROM emails WHERE id = ? AND deleted = 0`, emailID).Scan(&rowID, &threadID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -1060,7 +1063,7 @@ func (s *Store) softDeleteEmailTx(ctx context.Context, tx *sql.Tx, emailID strin
 	if _, err := tx.ExecContext(ctx, `DELETE FROM email_keywords WHERE email_id = ?`, emailID); err != nil {
 		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM emails_fts WHERE email_id = ?`, emailID); err != nil {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM emails_fts WHERE rowid = ?`, rowID); err != nil {
 		return nil, err
 	}
 
@@ -1593,12 +1596,16 @@ func (s *Store) DeleteSubmission(ctx context.Context, id string) (bool, string, 
 }
 
 func upsertEmailFTSTx(ctx context.Context, tx *sql.Tx, emailID, subject, fromText, toText, ccText, bccText, bodyText string) error {
-	if _, err := tx.ExecContext(ctx, `DELETE FROM emails_fts WHERE email_id = ?`, emailID); err != nil {
+	var rowID int64
+	if err := tx.QueryRowContext(ctx, `SELECT rowid FROM emails WHERE id = ?`, emailID).Scan(&rowID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM emails_fts WHERE rowid = ?`, rowID); err != nil {
 		return err
 	}
 	_, err := tx.ExecContext(ctx,
-		`INSERT INTO emails_fts(email_id, subject, from_text, to_text, cc_text, bcc_text, body_text) VALUES(?, ?, ?, ?, ?, ?, ?)`,
-		emailID, subject, fromText, toText, ccText, bccText, bodyText,
+		`INSERT INTO emails_fts(rowid, email_id, subject, from_text, to_text, cc_text, bcc_text, body_text) VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+		rowID, emailID, subject, fromText, toText, ccText, bccText, bodyText,
 	)
 	return err
 }

@@ -513,17 +513,35 @@ var defaultEmailProperties = []string{
 	"bodyValues", "textBody", "htmlBody", "attachments",
 }
 
-func needsBodyHydration(props []string, fetchText, fetchHTML, fetchAll bool) bool {
+const maxSyncMetadataHydrateBatch = 25
+
+// requiresBodyHydration returns true when the client explicitly asks for MIME structure,
+// body text/HTML values, attachments, or the full raw headers list.
+func requiresBodyHydration(props []string, fetchText, fetchHTML, fetchAll bool) bool {
 	if props == nil || fetchText || fetchHTML || fetchAll {
 		return true
 	}
+	for _, p := range props {
+		switch p {
+		case "headers", "bodyStructure", "textBody", "htmlBody", "attachments", "bodyValues":
+			return true
+		}
+	}
+	return false
+}
+
+// benefitsFromBodyHydration returns true when the client asks for metadata-adjacent fields
+// (preview, inReplyTo, references, header:*) that are populated once a message is hydrated.
+// For small batches (<= maxSyncMetadataHydrateBatch, e.g. viewing a thread or incremental sync)
+// we hydrate synchronously; for bulk initial sync pages (e.g. 500 IDs) we return stored metadata
+// immediately and let the background backfill hydrate them so HTTP requests never time out.
+func benefitsFromBodyHydration(props []string) bool {
 	for _, p := range props {
 		if strings.HasPrefix(p, "header:") {
 			return true
 		}
 		switch p {
-		case "inReplyTo", "references", "headers", "preview",
-			"bodyStructure", "textBody", "htmlBody", "attachments", "bodyValues", "sentAt":
+		case "inReplyTo", "references", "preview":
 			return true
 		}
 	}
@@ -556,7 +574,9 @@ func (a *AccountService) handleEmailGet(ctx context.Context, rawArgs json.RawMes
 		return nil, newMethodError("serverFail", err.Error())
 	}
 
-	if needsBodyHydration(args.Properties, args.FetchTextBodyValues, args.FetchHTMLBodyValues, args.FetchAllBodyValues) {
+	mustHydrate := requiresBodyHydration(args.Properties, args.FetchTextBodyValues, args.FetchHTMLBodyValues, args.FetchAllBodyValues)
+	wantHydrate := mustHydrate || benefitsFromBodyHydration(args.Properties)
+	if wantHydrate {
 		var toHydrate []string
 		for _, r := range recs {
 			if !r.BodyHydrated && r.HydrateError == "" {
@@ -564,11 +584,15 @@ func (a *AccountService) handleEmailGet(ctx context.Context, rawArgs json.RawMes
 			}
 		}
 		if len(toHydrate) > 0 {
-			a.EnsureHydrated(ctx, toHydrate)
-			// Reload hydrated rows cleanly.
-			recs, notFound, state, err = a.store.GetEmails(ctx, args.IDs)
-			if err != nil {
-				return nil, newMethodError("serverFail", err.Error())
+			if mustHydrate || len(toHydrate) <= maxSyncMetadataHydrateBatch {
+				a.EnsureHydrated(ctx, toHydrate)
+				// Reload hydrated rows cleanly.
+				recs, notFound, state, err = a.store.GetEmails(ctx, args.IDs)
+				if err != nil {
+					return nil, newMethodError("serverFail", err.Error())
+				}
+			} else {
+				a.wakeBackfill()
 			}
 		}
 	}
