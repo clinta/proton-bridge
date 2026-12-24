@@ -475,15 +475,17 @@ func (a *AccountService) initialSync(ctx context.Context) error {
 	if err := a.syncLabels(ctx); err != nil {
 		return err
 	}
-	if err := a.fullSyncMetadata(ctx); err != nil {
-		return err
-	}
-	// Contacts and Calendars sync are non-fatal so Mail always works even if another domain transiently fails.
+	// Sync Contacts and Calendars before full mail metadata pagination so they are available
+	// within seconds of startup even on large mailboxes. Non-fatal so Mail still syncs if
+	// another domain transiently fails.
 	if err := a.syncContactsMetadata(ctx); err != nil && ctx.Err() == nil {
 		a.log.WithError(err).Warn("Initial JMAP contacts sync failed; will retry on events")
 	}
 	if err := a.syncCalendars(ctx); err != nil && ctx.Err() == nil {
 		a.log.WithError(err).Warn("Initial JMAP calendars sync failed; will retry on events")
+	}
+	if err := a.fullSyncMetadata(ctx); err != nil {
+		return err
 	}
 	return nil
 }
@@ -514,17 +516,33 @@ func (a *AccountService) fullSyncMetadata(ctx context.Context) error {
 	liveIDs := make(map[string]struct{})
 	changedTypes := make(map[string]string)
 
-	for page := 0; ; page++ {
+	// Use Proton's EndID cursor pagination with Desc=true (matching syncservice/stage_metadata.go)
+	// for O(1) constant per-page latency and newest-first delivery so Inbox mail is indexed first.
+	var lastID string
+	for pageNum := 0; ; pageNum++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		metaPage, err := a.client.GetMessageMetadataPage(ctx, page, pageSize, proton.MessageFilter{})
+		rawPage, err := a.client.GetMessageMetadataPage(ctx, 0, pageSize, proton.MessageFilter{
+			Desc:  true,
+			EndID: lastID,
+		})
 		if err != nil {
-			return fmt.Errorf("fetch message metadata page %d: %w", page, err)
+			return fmt.Errorf("fetch message metadata page %d (endID=%s): %w", pageNum, lastID, err)
+		}
+		if len(rawPage) == 0 {
+			break
+		}
+
+		// Proton includes EndID again as rawPage[0] if that message still exists.
+		metaPage := rawPage
+		if lastID != "" && metaPage[0].ID == lastID {
+			metaPage = metaPage[1:]
 		}
 		if len(metaPage) == 0 {
 			break
 		}
+		lastID = metaPage[len(metaPage)-1].ID
 
 		recs := make([]store.EmailRecord, 0, len(metaPage))
 		for _, m := range metaPage {
@@ -535,11 +553,17 @@ func (a *AccountService) fullSyncMetadata(ctx context.Context) error {
 
 		ct, err := a.store.UpsertEmailMetadataBatch(ctx, recs)
 		if err != nil {
-			return fmt.Errorf("upsert metadata page %d: %w", page, err)
+			return fmt.Errorf("upsert metadata page %d: %w", pageNum, err)
 		}
 		maps.Copy(changedTypes, ct)
 
-		if len(metaPage) < pageSize {
+		// Publish immediately after the newest page so live clients see fresh mail right away.
+		if pageNum == 0 && len(changedTypes) > 0 {
+			a.publishState(changedTypes)
+			clear(changedTypes)
+		}
+
+		if len(rawPage) < pageSize {
 			break
 		}
 	}

@@ -164,17 +164,49 @@ func (f *fakeMailClient) DeleteLabel(_ context.Context, labelID string) error {
 	return nil
 }
 
-func (f *fakeMailClient) GetMessageMetadataPage(_ context.Context, page, pageSize int, _ proton.MessageFilter) ([]proton.MessageMetadata, error) {
+func (f *fakeMailClient) GetMessageMetadataPage(_ context.Context, page, pageSize int, filter proton.MessageFilter) ([]proton.MessageMetadata, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if page > 0 {
 		return nil, nil
 	}
-	out := make([]proton.MessageMetadata, 0, len(f.messages))
+	all := make([]proton.MessageMetadata, 0, len(f.messages))
 	for _, m := range f.messages {
-		out = append(out, m.MessageMetadata)
+		all = append(all, m.MessageMetadata)
 	}
-	return out, nil
+	slices.SortFunc(all, func(a, b proton.MessageMetadata) int {
+		if filter.Desc {
+			if a.Time != b.Time {
+				if a.Time > b.Time {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(b.ID, a.ID)
+		}
+		if a.Time != b.Time {
+			if a.Time < b.Time {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+
+	start := 0
+	if filter.EndID != "" {
+		idx := slices.IndexFunc(all, func(m proton.MessageMetadata) bool { return m.ID == filter.EndID })
+		if idx < 0 {
+			return nil, nil
+		}
+		// Mirror Proton API behavior: EndID is returned again as the first element of the page.
+		start = idx
+	}
+	end := min(start+pageSize, len(all))
+	if pageSize <= 0 {
+		end = len(all)
+	}
+	return all[start:end], nil
 }
 
 func (f *fakeMailClient) GetMessage(_ context.Context, messageID string) (proton.Message, error) {
