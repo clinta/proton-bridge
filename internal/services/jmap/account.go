@@ -112,6 +112,7 @@ type AccountService struct {
 	log            *logrus.Entry
 	client         MailAPIClient
 	contactsClient ContactsAPIClient
+	calClient      CalendarAPIClient
 	rawClient      *proton.Client
 	sender         DraftSender
 	panicHandler   async.PanicHandler
@@ -135,10 +136,14 @@ type AccountService struct {
 	blobGroup    singleflight.Group
 	contactGroup singleflight.Group
 
+	calKeysMu sync.RWMutex
+	calKeys   map[string]*UnlockedCalendarKeys
+
 	passiveCh    chan passiveMessage
 	coreExtrasCh chan protonraw.CoreEventExtras
 	backfillWake chan struct{}
 	contactWake  chan struct{}
+	calSyncWake  chan struct{}
 	metaReady    chan struct{}
 	metaOnce     sync.Once
 	closed       atomic.Bool
@@ -161,13 +166,16 @@ func NewAccountService(
 		dataDir = filepath.Join(server.cfg.DataDir, userID)
 	}
 
+	hook := protonraw.NewHook()
 	var (
 		mailClient     MailAPIClient
 		contactsClient ContactsAPIClient
+		calClient      CalendarAPIClient
 	)
 	if client != nil {
 		mailClient = client
 		contactsClient = client
+		calClient = newProtonCalendarClient(client, hook)
 	}
 
 	return &AccountService{
@@ -175,6 +183,7 @@ func NewAccountService(
 		log:                logrus.WithFields(logrus.Fields{"service": "jmap-account", "user": userID}),
 		client:             mailClient,
 		contactsClient:     contactsClient,
+		calClient:          calClient,
 		rawClient:          client,
 		sender:             &protonDraftSender{client: client, panicHandler: panicHandler},
 		panicHandler:       panicHandler,
@@ -185,12 +194,14 @@ func NewAccountService(
 		addressMode:        addressMode,
 		eventService:       eventService,
 		subscription:       userevents.NewEventSubscriber("jmap-" + userID),
-		hook:               protonraw.NewHook(),
+		hook:               hook,
 		dataDir:            dataDir,
+		calKeys:            make(map[string]*UnlockedCalendarKeys),
 		passiveCh:          make(chan passiveMessage, 64),
 		coreExtrasCh:       make(chan protonraw.CoreEventExtras, 32),
 		backfillWake:       make(chan struct{}, 1),
 		contactWake:        make(chan struct{}, 1),
+		calSyncWake:        make(chan struct{}, 1),
 		metaReady:          make(chan struct{}),
 	}
 }
@@ -275,6 +286,9 @@ func (a *AccountService) Start(ctx context.Context, group *orderedtasks.OrderedC
 	group.Go(ctx, a.userID, "jmap-contacts-backfill", func(ctx context.Context) {
 		a.runContactsBackfill(ctx)
 	})
+	group.Go(ctx, a.userID, "jmap-calendar-events", func(ctx context.Context) {
+		a.runCalendarEventLoop(ctx)
+	})
 
 	return nil
 }
@@ -302,6 +316,9 @@ func (a *AccountService) Resync(ctx context.Context) error {
 	}
 	if cErr := a.syncContactsMetadata(ctx); cErr != nil && ctx.Err() == nil {
 		a.log.WithError(cErr).Warn("Failed to resync JMAP contacts")
+	}
+	if calErr := a.syncCalendars(ctx); calErr != nil && ctx.Err() == nil {
+		a.log.WithError(calErr).Warn("Failed to resync JMAP calendars")
 	}
 	return nil
 }
@@ -332,6 +349,7 @@ func (a *AccountService) Close() {
 	if a.server != nil {
 		a.server.UnregisterAccount(a.userID)
 	}
+	a.clearAllCalendarKeys()
 	if a.store != nil {
 		if err := a.store.Close(); err != nil {
 			a.log.WithError(err).Warn("Failed to close JMAP store")
@@ -391,6 +409,9 @@ func (a *AccountService) handleCoreExtras(ctx context.Context, extras protonraw.
 	if len(extras.Contacts) > 0 || len(extras.ContactEmails) > 0 {
 		a.handleRawContactEvents(ctx, extras.Contacts, extras.ContactEmails)
 	}
+	if len(extras.Calendars) > 0 || len(extras.CalendarMembers) > 0 {
+		a.wakeCalendarSync()
+	}
 }
 
 func (a *AccountService) initialSync(ctx context.Context) error {
@@ -400,9 +421,12 @@ func (a *AccountService) initialSync(ctx context.Context) error {
 	if err := a.fullSyncMetadata(ctx); err != nil {
 		return err
 	}
-	// Contacts sync is non-fatal so Mail always works even if Contacts API transiently fails.
+	// Contacts and Calendars sync are non-fatal so Mail always works even if another domain transiently fails.
 	if err := a.syncContactsMetadata(ctx); err != nil && ctx.Err() == nil {
 		a.log.WithError(err).Warn("Initial JMAP contacts sync failed; will retry on events")
+	}
+	if err := a.syncCalendars(ctx); err != nil && ctx.Err() == nil {
+		a.log.WithError(err).Warn("Initial JMAP calendars sync failed; will retry on events")
 	}
 	return nil
 }
@@ -720,7 +744,7 @@ func (a *AccountService) HandleAddressEvents(ctx context.Context, evts []proton.
 		a.server.BumpSessionState()
 	}
 
-	var lastState string
+	var lastIdentityState, lastPartIdentityState string
 	for _, ev := range evts {
 		action := "updated"
 		switch ev.Action {
@@ -730,11 +754,21 @@ func (a *AccountService) HandleAddressEvents(ctx context.Context, evts []proton.
 			action = "destroyed"
 		}
 		if st, err := a.store.BumpState(ctx, DataTypeIdentity, ev.ID, action); err == nil {
-			lastState = st
+			lastIdentityState = st
+		}
+		if st, err := a.store.BumpState(ctx, DataTypeParticipantIdentity, ev.ID, action); err == nil {
+			lastPartIdentityState = st
 		}
 	}
-	if lastState != "" {
-		a.publishState(map[string]string{DataTypeIdentity: lastState})
+	changed := make(map[string]string)
+	if lastIdentityState != "" {
+		changed[DataTypeIdentity] = lastIdentityState
+	}
+	if lastPartIdentityState != "" {
+		changed[DataTypeParticipantIdentity] = lastPartIdentityState
+	}
+	if len(changed) > 0 {
+		a.publishState(changed)
 	}
 	return nil
 }

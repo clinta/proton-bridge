@@ -338,12 +338,21 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request, acct *Acc
 		MayCreateAddressBook:   false,
 	}
 
+	calendarsCap := CalendarsCapabilities{
+		MinDateTime:              "1970-01-01T00:00:00",
+		MaxDateTime:              "2037-12-31T23:59:59",
+		MaxExpandedQueryDuration: "P366D",
+		MaxParticipantsPerEvent:  100,
+		MayCreateCalendar:        true,
+	}
+
 	session := Session{
 		Capabilities: map[string]any{
 			CapCore:       coreCap,
 			CapMail:       mailCap,
 			CapSubmission: subCap,
 			CapContacts:   map[string]any{},
+			CapCalendars:  map[string]any{},
 		},
 		Accounts: map[string]Account{
 			accountID: {
@@ -354,6 +363,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request, acct *Acc
 					CapMail:       mailCap,
 					CapSubmission: subCap,
 					CapContacts:   contactsCap,
+					CapCalendars:  calendarsCap,
 				},
 			},
 		},
@@ -361,6 +371,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request, acct *Acc
 			CapMail:       accountID,
 			CapSubmission: accountID,
 			CapContacts:   accountID,
+			CapCalendars:  accountID,
 		},
 		Username:       username,
 		APIURL:         origin + "/jmap/api",

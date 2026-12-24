@@ -51,6 +51,10 @@ type Hook struct {
 	authMu      sync.RWMutex
 	uid         string
 	accessToken string
+	baseURL     string
+	httpClient  *http.Client
+	appVersion  string
+	userAgent   string
 }
 
 // NewHook creates a new passive hook.
@@ -89,7 +93,7 @@ func (h *Hook) Attach(client *proton.Client) {
 		h.authMu.Unlock()
 	})
 
-	client.AddPreRequestHook(func(_ *resty.Client, r *resty.Request) error {
+	client.AddPreRequestHook(func(rc *resty.Client, r *resty.Request) error {
 		uid := r.Header.Get("x-pm-uid")
 		token := r.Token
 		if token == "" {
@@ -97,16 +101,28 @@ func (h *Hook) Attach(client *proton.Client) {
 				token = after
 			}
 		}
-		if uid != "" || token != "" {
-			h.authMu.Lock()
-			if uid != "" {
-				h.uid = uid
-			}
-			if token != "" {
-				h.accessToken = token
-			}
-			h.authMu.Unlock()
+		h.authMu.Lock()
+		if uid != "" {
+			h.uid = uid
 		}
+		if token != "" {
+			h.accessToken = token
+		}
+		if rc != nil {
+			if rc.BaseURL != "" {
+				h.baseURL = rc.BaseURL
+			}
+			if hc := rc.GetClient(); hc != nil {
+				h.httpClient = hc
+			}
+			if av := rc.Header.Get("x-pm-appversion"); av != "" {
+				h.appVersion = av
+			}
+			if ua := rc.Header.Get("User-Agent"); ua != "" {
+				h.userAgent = ua
+			}
+		}
+		h.authMu.Unlock()
 		return nil
 	})
 
@@ -124,6 +140,13 @@ func (h *Hook) AuthTokens() (uid, accessToken string) {
 	h.authMu.RLock()
 	defer h.authMu.RUnlock()
 	return h.uid, h.accessToken
+}
+
+// TransportInfo returns the captured Proton API base URL, HTTP client, app version, and User-Agent.
+func (h *Hook) TransportInfo() (baseURL string, httpClient *http.Client, appVersion, userAgent string) {
+	h.authMu.RLock()
+	defer h.authMu.RUnlock()
+	return h.baseURL, h.httpClient, h.appVersion, h.userAgent
 }
 
 // LookupConversationID returns the observed Proton ConversationID for messageID, if known.

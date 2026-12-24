@@ -32,6 +32,7 @@ var supportedCapabilities = map[string]struct{}{
 	CapMail:       {},
 	CapSubmission: {},
 	CapContacts:   {},
+	CapCalendars:  {},
 }
 
 func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, acct *AccountService) {
@@ -285,6 +286,54 @@ func (s *Server) dispatchMethod(
 			return nil, err
 		}
 		return acct.handleContactCardSet(ctx, rawArgs, callID, createdIDs)
+
+	case "ParticipantIdentity/get":
+		if err := requireCap(CapCalendars); err != nil {
+			return nil, err
+		}
+		return acct.handleParticipantIdentityGet(ctx, rawArgs, callID)
+	case "ParticipantIdentity/changes":
+		if err := requireCap(CapCalendars); err != nil {
+			return nil, err
+		}
+		return acct.handleParticipantIdentityChanges(ctx, rawArgs, callID)
+
+	case "Calendar/get":
+		if err := requireCap(CapCalendars); err != nil {
+			return nil, err
+		}
+		return acct.handleCalendarGet(ctx, rawArgs, callID)
+	case "Calendar/changes":
+		if err := requireCap(CapCalendars); err != nil {
+			return nil, err
+		}
+		return acct.handleCalendarChanges(ctx, rawArgs, callID)
+	case "Calendar/set":
+		if err := requireCap(CapCalendars); err != nil {
+			return nil, err
+		}
+		return acct.handleCalendarSet(ctx, rawArgs, callID, createdIDs)
+
+	case "CalendarEvent/get":
+		if err := requireCap(CapCalendars); err != nil {
+			return nil, err
+		}
+		return acct.handleCalendarEventGet(ctx, rawArgs, callID)
+	case "CalendarEvent/changes":
+		if err := requireCap(CapCalendars); err != nil {
+			return nil, err
+		}
+		return acct.handleCalendarEventChanges(ctx, rawArgs, callID)
+	case "CalendarEvent/query":
+		if err := requireCap(CapCalendars); err != nil {
+			return nil, err
+		}
+		return acct.handleCalendarEventQuery(ctx, rawArgs, callID)
+	case "CalendarEvent/set":
+		if err := requireCap(CapCalendars); err != nil {
+			return nil, err
+		}
+		return acct.handleCalendarEventSet(ctx, rawArgs, callID, createdIDs)
 
 	default:
 		return nil, newMethodError("unknownMethod", fmt.Sprintf("unknown method %q", method))

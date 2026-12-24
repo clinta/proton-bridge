@@ -34,8 +34,11 @@ const (
 	DataTypeThread          = "Thread"
 	DataTypeIdentity        = "Identity"
 	DataTypeEmailSubmission = "EmailSubmission"
-	DataTypeAddressBook     = "AddressBook"
-	DataTypeContactCard     = "ContactCard"
+	DataTypeAddressBook         = "AddressBook"
+	DataTypeContactCard         = "ContactCard"
+	DataTypeCalendar            = "Calendar"
+	DataTypeCalendarEvent       = "CalendarEvent"
+	DataTypeParticipantIdentity = "ParticipantIdentity"
 
 	DefaultAddressBookID = "default"
 
@@ -120,6 +123,15 @@ type SubmissionCapabilities struct {
 type ContactsCapabilities struct {
 	MaxAddressBooksPerCard *int `json:"maxAddressBooksPerCard"`
 	MayCreateAddressBook   bool `json:"mayCreateAddressBook"`
+}
+
+// CalendarsCapabilities is the urn:ietf:params:jmap:calendars account capability object.
+type CalendarsCapabilities struct {
+	MinDateTime              string `json:"minDateTime"`
+	MaxDateTime              string `json:"maxDateTime"`
+	MaxExpandedQueryDuration string `json:"maxExpandedQueryDuration"`
+	MaxParticipantsPerEvent  int    `json:"maxParticipantsPerEvent"`
+	MayCreateCalendar        bool   `json:"mayCreateCalendar"`
 }
 
 // Request is an RFC 8620 §3.3 JMAP API Request object.

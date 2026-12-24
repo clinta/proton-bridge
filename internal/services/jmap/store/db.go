@@ -560,4 +560,63 @@ CREATE VIRTUAL TABLE IF NOT EXISTS contacts_fts USING fts5(
 	card_text,
 	tokenize='unicode61'
 );
+
+CREATE TABLE IF NOT EXISTS calendars (
+	id                         TEXT PRIMARY KEY,
+	member_id                  TEXT NOT NULL DEFAULT '',
+	address_id                 TEXT NOT NULL DEFAULT '',
+	email                      TEXT NOT NULL DEFAULT '',
+	name                       TEXT NOT NULL DEFAULT '',
+	description                TEXT NOT NULL DEFAULT '',
+	color                      TEXT NOT NULL DEFAULT '',
+	cal_type                   INTEGER NOT NULL DEFAULT 0,
+	flags                      INTEGER NOT NULL DEFAULT 0,
+	permissions                INTEGER NOT NULL DEFAULT 0,
+	display                    INTEGER NOT NULL DEFAULT 1,
+	priority                   INTEGER NOT NULL DEFAULT 0,
+	is_default                 INTEGER NOT NULL DEFAULT 0,
+	time_zone                  TEXT NOT NULL DEFAULT '',
+	default_alerts_timed_json  TEXT NOT NULL DEFAULT 'null',
+	default_alerts_allday_json TEXT NOT NULL DEFAULT 'null',
+	model_event_id             TEXT NOT NULL DEFAULT '',
+	deleted                    INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS calendar_events (
+	id                  TEXT PRIMARY KEY,
+	calendar_id         TEXT NOT NULL,
+	uid                 TEXT NOT NULL DEFAULT '',
+	shared_event_id     TEXT NOT NULL DEFAULT '',
+	recurrence_id       INTEGER,
+	recurrence_id_local TEXT NOT NULL DEFAULT '',
+	is_organizer        INTEGER NOT NULL DEFAULT 0,
+	permissions         INTEGER NOT NULL DEFAULT 0,
+	start_time          INTEGER NOT NULL DEFAULT 0,
+	end_time            INTEGER NOT NULL DEFAULT 0,
+	full_day            INTEGER NOT NULL DEFAULT 0,
+	is_recurring        INTEGER NOT NULL DEFAULT 0,
+	modify_time         INTEGER NOT NULL DEFAULT 0,
+	shared_key_packet   TEXT NOT NULL DEFAULT '',
+	calendar_key_packet TEXT NOT NULL DEFAULT '',
+	address_key_packet  TEXT NOT NULL DEFAULT '',
+	title               TEXT NOT NULL DEFAULT '',
+	description         TEXT NOT NULL DEFAULT '',
+	location            TEXT NOT NULL DEFAULT '',
+	participants_text   TEXT NOT NULL DEFAULT '',
+	event_json          TEXT NOT NULL DEFAULT '{}',
+	raw_vevent          TEXT NOT NULL DEFAULT '',
+	deleted             INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_cal_events_cal ON calendar_events(deleted, calendar_id, start_time);
+CREATE INDEX IF NOT EXISTS idx_cal_events_uid ON calendar_events(deleted, calendar_id, uid);
+CREATE INDEX IF NOT EXISTS idx_cal_events_time ON calendar_events(deleted, start_time, end_time);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS calendar_events_fts USING fts5(
+	event_id UNINDEXED,
+	title,
+	description,
+	location,
+	participants_text,
+	tokenize='unicode61'
+);
 `
