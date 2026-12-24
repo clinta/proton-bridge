@@ -34,6 +34,10 @@ const (
 	DataTypeThread          = "Thread"
 	DataTypeIdentity        = "Identity"
 	DataTypeEmailSubmission = "EmailSubmission"
+	DataTypeAddressBook     = "AddressBook"
+	DataTypeContactCard     = "ContactCard"
+
+	DefaultAddressBookID = "default"
 
 	MaxSizeUpload              = 25 * 1024 * 1024 // 25 MiB (Proton limit)
 	MaxConcurrentUpload        = 4
@@ -110,6 +114,12 @@ type MailCapabilities struct {
 type SubmissionCapabilities struct {
 	MaxDelayedSend       int                 `json:"maxDelayedSend"`
 	SubmissionExtensions map[string][]string `json:"submissionExtensions"`
+}
+
+// ContactsCapabilities is the urn:ietf:params:jmap:contacts account capability object (RFC 9610 §1.4.1).
+type ContactsCapabilities struct {
+	MaxAddressBooksPerCard *int `json:"maxAddressBooksPerCard"`
+	MayCreateAddressBook   bool `json:"mayCreateAddressBook"`
 }
 
 // Request is an RFC 8620 §3.3 JMAP API Request object.

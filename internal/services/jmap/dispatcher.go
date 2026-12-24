@@ -31,6 +31,7 @@ var supportedCapabilities = map[string]struct{}{
 	CapCore:       {},
 	CapMail:       {},
 	CapSubmission: {},
+	CapContacts:   {},
 }
 
 func (s *Server) handleAPI(w http.ResponseWriter, r *http.Request, acct *AccountService) {
@@ -247,6 +248,43 @@ func (s *Server) dispatchMethod(
 			return nil, err
 		}
 		return acct.handleEmailSubmissionSet(ctx, rawArgs, callID, createdIDs)
+
+	case "AddressBook/get":
+		if err := requireCap(CapContacts); err != nil {
+			return nil, err
+		}
+		return acct.handleAddressBookGet(ctx, rawArgs, callID)
+	case "AddressBook/changes":
+		if err := requireCap(CapContacts); err != nil {
+			return nil, err
+		}
+		return acct.handleAddressBookChanges(ctx, rawArgs, callID)
+	case "AddressBook/set":
+		if err := requireCap(CapContacts); err != nil {
+			return nil, err
+		}
+		return acct.handleAddressBookSet(ctx, rawArgs, callID)
+
+	case "ContactCard/get":
+		if err := requireCap(CapContacts); err != nil {
+			return nil, err
+		}
+		return acct.handleContactCardGet(ctx, rawArgs, callID)
+	case "ContactCard/changes":
+		if err := requireCap(CapContacts); err != nil {
+			return nil, err
+		}
+		return acct.handleContactCardChanges(ctx, rawArgs, callID)
+	case "ContactCard/query":
+		if err := requireCap(CapContacts); err != nil {
+			return nil, err
+		}
+		return acct.handleContactCardQuery(ctx, rawArgs, callID)
+	case "ContactCard/set":
+		if err := requireCap(CapContacts); err != nil {
+			return nil, err
+		}
+		return acct.handleContactCardSet(ctx, rawArgs, callID, createdIDs)
 
 	default:
 		return nil, newMethodError("unknownMethod", fmt.Sprintf("unknown method %q", method))

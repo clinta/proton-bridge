@@ -333,11 +333,17 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request, acct *Acc
 		SubmissionExtensions: map[string][]string{},
 	}
 
+	contactsCap := ContactsCapabilities{
+		MaxAddressBooksPerCard: nil,
+		MayCreateAddressBook:   false,
+	}
+
 	session := Session{
 		Capabilities: map[string]any{
 			CapCore:       coreCap,
 			CapMail:       mailCap,
 			CapSubmission: subCap,
+			CapContacts:   map[string]any{},
 		},
 		Accounts: map[string]Account{
 			accountID: {
@@ -347,12 +353,14 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request, acct *Acc
 				AccountCapabilities: map[string]any{
 					CapMail:       mailCap,
 					CapSubmission: subCap,
+					CapContacts:   contactsCap,
 				},
 			},
 		},
 		PrimaryAccounts: map[string]string{
 			CapMail:       accountID,
 			CapSubmission: accountID,
+			CapContacts:   accountID,
 		},
 		Username:       username,
 		APIURL:         origin + "/jmap/api",

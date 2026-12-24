@@ -515,4 +515,49 @@ CREATE TABLE IF NOT EXISTS email_submissions (
 	delivery_status_json TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_submissions_email ON email_submissions(email_id);
+
+CREATE TABLE IF NOT EXISTS contacts (
+	id              TEXT PRIMARY KEY,
+	uid             TEXT NOT NULL DEFAULT '',
+	name            TEXT NOT NULL DEFAULT '',
+	kind            TEXT NOT NULL DEFAULT 'individual',
+	emails_text     TEXT NOT NULL DEFAULT '',
+	phones_text     TEXT NOT NULL DEFAULT '',
+	org_text        TEXT NOT NULL DEFAULT '',
+	card_text       TEXT NOT NULL DEFAULT '',
+	create_time     INTEGER NOT NULL DEFAULT 0,
+	modify_time     INTEGER NOT NULL DEFAULT 0,
+	size            INTEGER NOT NULL DEFAULT 0,
+	hydrated        INTEGER NOT NULL DEFAULT 0,
+	card_json       TEXT NOT NULL DEFAULT '{}',
+	signed_vcard    TEXT NOT NULL DEFAULT '',
+	encrypted_vcard TEXT NOT NULL DEFAULT '',
+	deleted         INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_contacts_uid ON contacts(deleted, uid);
+CREATE INDEX IF NOT EXISTS idx_contacts_name ON contacts(deleted, name COLLATE NOCASE, id);
+CREATE INDEX IF NOT EXISTS idx_contacts_unhydrated ON contacts(deleted, hydrated, modify_time DESC);
+
+CREATE TABLE IF NOT EXISTS contact_photos (
+	blob_id    TEXT PRIMARY KEY,
+	contact_id TEXT NOT NULL,
+	media_type TEXT NOT NULL,
+	data       BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_contact_photos_contact ON contact_photos(contact_id);
+
+CREATE TABLE IF NOT EXISTS contact_groups (
+	id   TEXT PRIMARY KEY,
+	name TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS contacts_fts USING fts5(
+	contact_id UNINDEXED,
+	name,
+	emails_text,
+	phones_text,
+	org_text,
+	card_text,
+	tokenize='unicode61'
+);
 `

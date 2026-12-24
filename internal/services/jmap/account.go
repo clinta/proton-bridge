@@ -108,13 +108,14 @@ type passiveMessage struct {
 // AccountService manages JMAP state, SQLite+FTS5 indexing, full-history body backfill,
 // and Proton event synchronization for a single logged-in Bridge user.
 type AccountService struct {
-	userID       string
-	log          *logrus.Entry
-	client       MailAPIClient
-	rawClient    *proton.Client
-	sender       DraftSender
-	panicHandler async.PanicHandler
-	server       *Server
+	userID         string
+	log            *logrus.Entry
+	client         MailAPIClient
+	contactsClient ContactsAPIClient
+	rawClient      *proton.Client
+	sender         DraftSender
+	panicHandler   async.PanicHandler
+	server         *Server
 
 	bridgePassProvider useridentity.BridgePassProvider
 	keyPassProvider    useridentity.KeyPassProvider
@@ -132,9 +133,12 @@ type AccountService struct {
 
 	hydrateGroup singleflight.Group
 	blobGroup    singleflight.Group
+	contactGroup singleflight.Group
 
 	passiveCh    chan passiveMessage
+	coreExtrasCh chan protonraw.CoreEventExtras
 	backfillWake chan struct{}
+	contactWake  chan struct{}
 	metaReady    chan struct{}
 	metaOnce     sync.Once
 	closed       atomic.Bool
@@ -157,10 +161,20 @@ func NewAccountService(
 		dataDir = filepath.Join(server.cfg.DataDir, userID)
 	}
 
+	var (
+		mailClient     MailAPIClient
+		contactsClient ContactsAPIClient
+	)
+	if client != nil {
+		mailClient = client
+		contactsClient = client
+	}
+
 	return &AccountService{
 		userID:             userID,
 		log:                logrus.WithFields(logrus.Fields{"service": "jmap-account", "user": userID}),
-		client:             client,
+		client:             mailClient,
+		contactsClient:     contactsClient,
 		rawClient:          client,
 		sender:             &protonDraftSender{client: client, panicHandler: panicHandler},
 		panicHandler:       panicHandler,
@@ -174,7 +188,9 @@ func NewAccountService(
 		hook:               protonraw.NewHook(),
 		dataDir:            dataDir,
 		passiveCh:          make(chan passiveMessage, 64),
+		coreExtrasCh:       make(chan protonraw.CoreEventExtras, 32),
 		backfillWake:       make(chan struct{}, 1),
+		contactWake:        make(chan struct{}, 1),
 		metaReady:          make(chan struct{}),
 	}
 }
@@ -234,6 +250,15 @@ func (a *AccountService) Start(ctx context.Context, group *orderedtasks.OrderedC
 		default:
 		}
 	})
+	a.hook.SetCoreExtrasObserver(func(extras protonraw.CoreEventExtras) {
+		if a.closed.Load() {
+			return
+		}
+		select {
+		case a.coreExtrasCh <- extras:
+		default:
+		}
+	})
 	a.hook.Attach(a.rawClient)
 
 	a.server.RegisterAccount(a)
@@ -246,6 +271,9 @@ func (a *AccountService) Start(ctx context.Context, group *orderedtasks.OrderedC
 	})
 	group.Go(ctx, a.userID, "jmap-passive", func(ctx context.Context) {
 		a.runPassiveHydrator(ctx)
+	})
+	group.Go(ctx, a.userID, "jmap-contacts-backfill", func(ctx context.Context) {
+		a.runContactsBackfill(ctx)
 	})
 
 	return nil
@@ -269,7 +297,13 @@ func (a *AccountService) Resync(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return a.fullSyncMetadata(ctx)
+	if err := a.fullSyncMetadata(ctx); err != nil {
+		return err
+	}
+	if cErr := a.syncContactsMetadata(ctx); cErr != nil && ctx.Err() == nil {
+		a.log.WithError(cErr).Warn("Failed to resync JMAP contacts")
+	}
+	return nil
 }
 
 // OnLogout unregisters the account from the JMAP server without deleting cached data.
@@ -340,6 +374,8 @@ func (a *AccountService) run(ctx context.Context) {
 			return
 		case <-pruneTicker.C:
 			a.store.PruneUploads(24 * time.Hour)
+		case extras := <-a.coreExtrasCh:
+			a.handleCoreExtras(ctx, extras)
 		case evt, ok := <-a.subscription.OnEventCh():
 			if !ok {
 				return
@@ -351,11 +387,24 @@ func (a *AccountService) run(ctx context.Context) {
 	}
 }
 
+func (a *AccountService) handleCoreExtras(ctx context.Context, extras protonraw.CoreEventExtras) {
+	if len(extras.Contacts) > 0 || len(extras.ContactEmails) > 0 {
+		a.handleRawContactEvents(ctx, extras.Contacts, extras.ContactEmails)
+	}
+}
+
 func (a *AccountService) initialSync(ctx context.Context) error {
 	if err := a.syncLabels(ctx); err != nil {
 		return err
 	}
-	return a.fullSyncMetadata(ctx)
+	if err := a.fullSyncMetadata(ctx); err != nil {
+		return err
+	}
+	// Contacts sync is non-fatal so Mail always works even if Contacts API transiently fails.
+	if err := a.syncContactsMetadata(ctx); err != nil && ctx.Err() == nil {
+		a.log.WithError(err).Warn("Initial JMAP contacts sync failed; will retry on events")
+	}
+	return nil
 }
 
 func (a *AccountService) syncLabels(ctx context.Context) error {
@@ -613,6 +662,19 @@ func (a *AccountService) decryptAndStoreBody(ctx context.Context, msg proton.Mes
 	return a.store.UpdateEmailBody(ctx, msg.ID, hydrated)
 }
 
+func (a *AccountService) withUserKR(fn func(userKR *crypto.KeyRing) error) error {
+	a.identityMu.RLock()
+	idState := a.identity.Clone()
+	a.identityMu.RUnlock()
+
+	userKR, err := idState.User.Keys.Unlock(a.keyPassProvider.KeyPass(), nil)
+	if err != nil {
+		return fmt.Errorf("unlock user keyring: %w", err)
+	}
+	defer userKR.ClearPrivateParams()
+	return fn(userKR)
+}
+
 func (a *AccountService) withAddrKR(addrID string, fn func(userKR, addrKR *crypto.KeyRing) error) error {
 	a.identityMu.RLock()
 	idState := a.identity.Clone()
@@ -683,6 +745,15 @@ func (a *AccountService) HandleLabelEvents(ctx context.Context, evts []proton.La
 		lastState  string
 	)
 	for _, ev := range evts {
+		if ev.Label.Type == proton.LabelTypeContactGroup {
+			switch ev.Action {
+			case proton.EventCreate, proton.EventUpdate, proton.EventUpdateFlags:
+				_ = a.store.UpsertContactGroup(ctx, ev.Label.ID, ev.Label.Name)
+			case proton.EventDelete:
+				_ = a.store.DeleteContactGroup(ctx, ev.ID)
+			}
+			continue
+		}
 		switch ev.Action {
 		case proton.EventCreate, proton.EventUpdate, proton.EventUpdateFlags:
 			changed, st, err := a.store.UpsertMailbox(ctx, ev.Label)
@@ -694,6 +765,7 @@ func (a *AccountService) HandleLabelEvents(ctx context.Context, evts []proton.La
 				lastState = st
 			}
 		case proton.EventDelete:
+			_ = a.store.DeleteContactGroup(ctx, ev.ID)
 			changed, st, err := a.store.DeleteMailbox(ctx, ev.ID)
 			if err != nil {
 				return err
@@ -778,7 +850,8 @@ func (a *AccountService) SaveUpload(data []byte, contentType string) (string, in
 }
 
 // DownloadBlob serves uploaded blobs ("u:*"), full RFC 822 emails ("m:*"),
-// Proton attachments ("a:<msgID>:<attID>"), and MIME body parts ("p:<msgID>:<partID>").
+// Proton attachments ("a:<msgID>:<attID>"), MIME body parts ("p:<msgID>:<partID>"),
+// and contact photos ("c:<contactID>:<mediaKey>").
 func (a *AccountService) DownloadBlob(ctx context.Context, blobID string) ([]byte, string, error) {
 	if strings.HasPrefix(blobID, "u:") {
 		data, ct, err := a.store.ReadUpload(blobID)
@@ -786,6 +859,26 @@ func (a *AccountService) DownloadBlob(ctx context.Context, blobID string) ([]byt
 			return nil, "", errBlobNotFound
 		}
 		return data, ct, err
+	}
+
+	if strings.HasPrefix(blobID, "c:") {
+		data, ct, ok, err := a.store.GetContactPhoto(ctx, blobID)
+		if err != nil {
+			return nil, "", err
+		}
+		if ok {
+			return data, ct, nil
+		}
+		// Contact photo may not be hydrated yet; hydrate the owning contact on-demand.
+		rest := strings.TrimPrefix(blobID, "c:")
+		if contactID, _, hasSep := strings.Cut(rest, ":"); hasSep && contactID != "" && a.contactsClient != nil {
+			if _, hErr := a.hydrateContact(ctx, contactID); hErr == nil {
+				if data, ct, ok, err := a.store.GetContactPhoto(ctx, blobID); err == nil && ok {
+					return data, ct, nil
+				}
+			}
+		}
+		return nil, "", errBlobNotFound
 	}
 
 	type blobResult struct {
