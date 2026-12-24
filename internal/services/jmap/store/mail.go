@@ -375,20 +375,25 @@ func (s *Store) DeleteMailbox(ctx context.Context, id string) (map[string]string
 
 func (s *Store) removeMailboxEmailsTx(ctx context.Context, tx *sql.Tx, mailboxID string) (int64, error) {
 	rows, err := tx.QueryContext(ctx,
-		`SELECT em.email_id FROM email_mailboxes em JOIN emails e ON e.id = em.email_id WHERE em.mailbox_id = ? AND e.deleted = 0`,
+		`SELECT em.email_id, e.is_draft, e.flags FROM email_mailboxes em JOIN emails e ON e.id = em.email_id WHERE em.mailbox_id = ? AND e.deleted = 0`,
 		mailboxID,
 	)
 	if err != nil {
 		return 0, err
 	}
-	var affected []string
+	type affectedEmail struct {
+		id      string
+		isDraft int
+		flags   int64
+	}
+	var affected []affectedEmail
 	for rows.Next() {
-		var eid string
-		if err := rows.Scan(&eid); err != nil {
+		var a affectedEmail
+		if err := rows.Scan(&a.id, &a.isDraft, &a.flags); err != nil {
 			_ = rows.Close()
 			return 0, err
 		}
-		affected = append(affected, eid)
+		affected = append(affected, a)
 	}
 	_ = rows.Close()
 	if err := rows.Err(); err != nil {
@@ -400,8 +405,22 @@ func (s *Store) removeMailboxEmailsTx(ctx context.Context, tx *sql.Tx, mailboxID
 	}
 
 	var lastEmailSeq int64
-	for _, eid := range affected {
-		seq, err := s.recordChangeTx(ctx, tx, "Email", eid, "updated")
+	for _, a := range affected {
+		// RFC 8621 §4.1.1: every Email must belong to at least one Mailbox.
+		var remaining int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM email_mailboxes WHERE email_id = ?`, a.id).Scan(&remaining); err != nil {
+			return 0, err
+		}
+		if remaining == 0 {
+			fallback := fallbackMailboxForFlags(a.isDraft != 0, a.flags)
+			if fallback != mailboxID {
+				if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO email_mailboxes(email_id, mailbox_id) VALUES(?, ?)`, a.id, fallback); err != nil {
+					return 0, err
+				}
+			}
+		}
+
+		seq, err := s.recordChangeTx(ctx, tx, "Email", a.id, "updated")
 		if err != nil {
 			return 0, err
 		}
@@ -546,6 +565,16 @@ func (s *Store) GetMailboxIDSet(ctx context.Context) (map[string]struct{}, error
 	return set, rows.Err()
 }
 
+func fallbackMailboxForFlags(isDraft bool, flags int64) string {
+	if isDraft {
+		return proton.DraftsLabel
+	}
+	if proton.MessageFlag(flags)&proton.MessageFlagSent != 0 {
+		return proton.SentLabel
+	}
+	return proton.ArchiveLabel
+}
+
 // EmailFromProtonMetadata builds an EmailRecord from Proton's MessageMetadata.
 func EmailFromProtonMetadata(m proton.MessageMetadata, conversationID string, exposedMailboxes map[string]struct{}) EmailRecord {
 	threadID := conversationID
@@ -574,6 +603,29 @@ func EmailFromProtonMetadata(m proton.MessageMetadata, conversationID string, ex
 		if !slices.Contains(mboxes, lid) {
 			mboxes = append(mboxes, lid)
 		}
+	}
+
+	// RFC 8621 §4.1.1: every Email must belong to at least one Mailbox.
+	// Proton messages that live only under virtual/unexposed system labels (e.g. AllMail=5 or Snoozed=16)
+	// fall back to Drafts, Sent, or Archive so clients never see empty mailboxIds.
+	if len(mboxes) == 0 {
+		fallback := fallbackMailboxForFlags(
+			m.IsDraft() || slices.Contains(m.LabelIDs, proton.AllDraftsLabel),
+			int64(m.Flags),
+		)
+		if slices.Contains(m.LabelIDs, proton.AllSentLabel) && !m.IsDraft() {
+			fallback = proton.SentLabel
+		}
+		if exposedMailboxes != nil {
+			if _, ok := exposedMailboxes[fallback]; !ok {
+				if _, ok := exposedMailboxes[proton.ArchiveLabel]; ok {
+					fallback = proton.ArchiveLabel
+				} else if _, ok := exposedMailboxes[proton.InboxLabel]; ok {
+					fallback = proton.InboxLabel
+				}
+			}
+		}
+		mboxes = append(mboxes, fallback)
 	}
 
 	extID := strings.Trim(strings.TrimSpace(m.ExternalID), "<>")

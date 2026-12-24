@@ -659,9 +659,19 @@ func projectEmail(
 		case "threadId":
 			out["threadId"] = r.ThreadID
 		case "mailboxIds":
-			m := make(map[string]bool, len(r.MailboxIDs))
+			m := make(map[string]bool, max(len(r.MailboxIDs), 1))
 			for _, mid := range r.MailboxIDs {
 				m[mid] = true
+			}
+			if len(m) == 0 {
+				switch {
+				case r.IsDraft:
+					m[proton.DraftsLabel] = true
+				case proton.MessageFlag(r.Flags)&proton.MessageFlagSent != 0:
+					m[proton.SentLabel] = true
+				default:
+					m[proton.ArchiveLabel] = true
+				}
 			}
 			out["mailboxIds"] = m
 		case "keywords":

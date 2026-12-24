@@ -34,7 +34,7 @@ import (
 )
 
 const (
-	schemaVersion       = "2"
+	schemaVersion       = "3"
 	maxRetainedChanges  = 50000
 	defaultBlobCacheMax = 512 * 1024 * 1024
 )
@@ -166,31 +166,80 @@ func (s *Store) initSchema() error {
 
 	// Schema v2 aligns FTS5 rowids 1:1 with parent table rowids so FTS updates/deletes
 	// run in O(log N) via WHERE rowid = ? instead of O(N) full-table scans on unindexed IDs.
+	// Schema v3 ensures every active email belongs to at least one exposed JMAP mailbox (RFC 8621 §4.1.1).
 	var curVer string
 	_ = s.db.QueryRow(`SELECT value FROM meta WHERE key = 'schema_version'`).Scan(&curVer)
 	if curVer != schemaVersion {
 		tx, err := s.db.Begin()
 		if err != nil {
-			return fmt.Errorf("begin fts rowid migration: %w", err)
+			return fmt.Errorf("begin jmap schema migration: %w", err)
 		}
 		defer func() { _ = tx.Rollback() }()
 
-		stmts := []string{
-			`DELETE FROM emails_fts`,
-			`INSERT INTO emails_fts(rowid, email_id, subject, from_text, to_text, cc_text, bcc_text, body_text)
-			 SELECT rowid, id, subject, from_search, to_search, cc_search, bcc_search, body_text FROM emails WHERE deleted = 0`,
-			`DELETE FROM contacts_fts`,
-			`INSERT INTO contacts_fts(rowid, contact_id, name, emails_text, phones_text, org_text, card_text)
-			 SELECT rowid, id, name, emails_text, phones_text, org_text, card_text FROM contacts WHERE deleted = 0`,
-			`DELETE FROM calendar_events_fts`,
-			`INSERT INTO calendar_events_fts(rowid, event_id, title, description, location, participants_text)
-			 SELECT rowid, id, title, description, location, participants_text FROM calendar_events WHERE deleted = 0 AND recurrence_id IS NULL`,
-			`INSERT INTO meta(key, value) VALUES('schema_version', '` + schemaVersion + `') ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-		}
-		for _, stmt := range stmts {
-			if _, err := tx.Exec(stmt); err != nil {
-				return fmt.Errorf("migrate jmap schema to v%s: %w", schemaVersion, err)
+		if curVer == "" || curVer == "1" {
+			stmts := []string{
+				`DELETE FROM emails_fts`,
+				`INSERT INTO emails_fts(rowid, email_id, subject, from_text, to_text, cc_text, bcc_text, body_text)
+				 SELECT rowid, id, subject, from_search, to_search, cc_search, bcc_search, body_text FROM emails WHERE deleted = 0`,
+				`DELETE FROM contacts_fts`,
+				`INSERT INTO contacts_fts(rowid, contact_id, name, emails_text, phones_text, org_text, card_text)
+				 SELECT rowid, id, name, emails_text, phones_text, org_text, card_text FROM contacts WHERE deleted = 0`,
+				`DELETE FROM calendar_events_fts`,
+				`INSERT INTO calendar_events_fts(rowid, event_id, title, description, location, participants_text)
+				 SELECT rowid, id, title, description, location, participants_text FROM calendar_events WHERE deleted = 0 AND recurrence_id IS NULL`,
 			}
+			for _, stmt := range stmts {
+				if _, err := tx.Exec(stmt); err != nil {
+					return fmt.Errorf("migrate jmap schema to v2: %w", err)
+				}
+			}
+		}
+
+		// Assign fallback Archive/Drafts/Sent mailbox to any active email with 0 exposed mailboxes.
+		orphanRows, err := tx.Query(`
+			SELECT e.id, e.is_draft, e.flags
+			FROM emails e
+			WHERE e.deleted = 0
+			  AND NOT EXISTS (SELECT 1 FROM email_mailboxes em WHERE em.email_id = e.id)
+		`)
+		if err != nil {
+			return fmt.Errorf("query orphan emails for v3 migration: %w", err)
+		}
+		type orphan struct {
+			id      string
+			isDraft int
+			flags   int64
+		}
+		var orphans []orphan
+		for orphanRows.Next() {
+			var o orphan
+			if err := orphanRows.Scan(&o.id, &o.isDraft, &o.flags); err != nil {
+				_ = orphanRows.Close()
+				return fmt.Errorf("scan orphan email: %w", err)
+			}
+			orphans = append(orphans, o)
+		}
+		_ = orphanRows.Close()
+
+		touchedMboxes := make(map[string]struct{})
+		for _, o := range orphans {
+			fallback := fallbackMailboxForFlags(o.isDraft != 0, o.flags)
+			if _, err := tx.Exec(`INSERT OR IGNORE INTO email_mailboxes(email_id, mailbox_id) VALUES(?, ?)`, o.id, fallback); err != nil {
+				return fmt.Errorf("assign fallback mailbox to orphan email %s: %w", o.id, err)
+			}
+			if _, err := s.recordChangeTx(context.Background(), tx, "Email", o.id, "updated"); err != nil {
+				return fmt.Errorf("record orphan email change: %w", err)
+			}
+			touchedMboxes[fallback] = struct{}{}
+		}
+		for mid := range touchedMboxes {
+			if _, err := s.recordChangeTx(context.Background(), tx, "Mailbox", mid, "updated"); err != nil {
+				return fmt.Errorf("record fallback mailbox change: %w", err)
+			}
+		}
+
+		if _, err := tx.Exec(`INSERT INTO meta(key, value) VALUES('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, schemaVersion); err != nil {
+			return fmt.Errorf("update schema_version to v%s: %w", schemaVersion, err)
 		}
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("commit jmap schema migration: %w", err)

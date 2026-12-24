@@ -1707,12 +1707,22 @@ func (a *AccountService) syncCalendars(ctx context.Context) error {
 			return ctx.Err()
 		}
 		liveCalIDs[pCal.ID] = struct{}{}
+		existingCal, hadExisting, _ := a.store.GetCalendar(ctx, pCal.ID)
 		rec := a.buildCalendarRecord(ctx, pCal, defaultCalID, primaryTZ)
+		if hadExisting && existingCal.ModelEventID != "" {
+			rec.ModelEventID = existingCal.ModelEventID
+		}
 		if changed, st, err := a.store.UpsertCalendar(ctx, rec); err == nil && changed {
 			changedTypes[DataTypeCalendar] = st
 		}
 
-		if err := a.syncSingleCalendarEvents(ctx, rec, changedTypes); err != nil && ctx.Err() == nil {
+		// On restart when a calendar already has a persisted model_event_id, apply delta
+		// model events instead of re-listing and re-decrypting all historical events.
+		// pollCalendarModelEvents automatically falls back to syncSingleCalendarEvents if
+		// Proton signals Refresh != 0.
+		if rec.ModelEventID != "" {
+			a.pollCalendarModelEvents(ctx, rec, changedTypes)
+		} else if err := a.syncSingleCalendarEvents(ctx, rec, changedTypes); err != nil && ctx.Err() == nil {
 			a.log.WithError(err).WithField("calendarID", rec.ID).Debug("Failed to sync events for calendar")
 		}
 	}

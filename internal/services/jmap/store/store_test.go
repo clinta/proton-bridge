@@ -246,3 +246,57 @@ func TestStoreBlobsAndLRUEviction(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok3, "newest entry should remain cached")
 }
+
+func TestOrphanMailboxFallback(t *testing.T) {
+	ctx := t.Context()
+	st, err := Open(t.TempDir(), 0)
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	_, err = st.SyncMailboxes(ctx, []proton.Label{
+		{ID: proton.InboxLabel, Name: "Inbox", Type: proton.LabelTypeSystem},
+		{ID: proton.DraftsLabel, Name: "Drafts", Type: proton.LabelTypeSystem},
+		{ID: proton.SentLabel, Name: "Sent", Type: proton.LabelTypeSystem},
+		{ID: proton.ArchiveLabel, Name: "Archive", Type: proton.LabelTypeSystem},
+		{ID: "lbl-custom", Name: "Custom", Type: proton.LabelTypeFolder},
+	})
+	require.NoError(t, err)
+	exposed, err := st.GetMailboxIDSet(ctx)
+	require.NoError(t, err)
+
+	// Message with only AllMail + unexposed system label (e.g. Snoozed=16) must fall back to Archive.
+	rec := EmailFromProtonMetadata(proton.MessageMetadata{
+		ID:       "m-virtual-only",
+		LabelIDs: []string{proton.AllMailLabel, "16"},
+		Flags:    proton.MessageFlagReceived,
+		Time:     1700000000,
+	}, "conv-1", exposed)
+	require.Equal(t, []string{proton.ArchiveLabel}, rec.MailboxIDs)
+
+	// Sent message with only AllSent + AllMail must fall back to Sent.
+	recSent := EmailFromProtonMetadata(proton.MessageMetadata{
+		ID:       "m-sent-only",
+		LabelIDs: []string{proton.AllMailLabel, proton.AllSentLabel},
+		Flags:    proton.MessageFlagSent,
+		Time:     1700000001,
+	}, "conv-2", exposed)
+	require.Equal(t, []string{proton.SentLabel}, recSent.MailboxIDs)
+
+	// Deleting the only custom mailbox of an email reassigns it to Archive instead of leaving mailboxIds empty.
+	recCustom := EmailFromProtonMetadata(proton.MessageMetadata{
+		ID:       "m-custom-only",
+		LabelIDs: []string{proton.AllMailLabel, "lbl-custom"},
+		Flags:    proton.MessageFlagReceived,
+		Time:     1700000002,
+	}, "conv-3", exposed)
+	_, err = st.UpsertEmailMetadata(ctx, recCustom, false)
+	require.NoError(t, err)
+
+	_, err = st.DeleteMailbox(ctx, "lbl-custom")
+	require.NoError(t, err)
+
+	got, _, _, err := st.GetEmails(ctx, []string{"m-custom-only"})
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, []string{proton.ArchiveLabel}, got[0].MailboxIDs)
+}
