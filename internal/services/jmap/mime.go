@@ -19,6 +19,7 @@ package jmap
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -92,6 +93,28 @@ var (
 	urlRegex = regexp.MustCompile(`<([^>]+)>`)
 )
 
+func extractThreadingHeadersFromParsed(parsedHeaders []EmailHeader) (extID string, inReplyTo, references []string) {
+	if mids := extractMessageIDs(headerFirstRaw(parsedHeaders, "Message-ID")); len(mids) > 0 {
+		extID = mids[0]
+	}
+	inReplyTo = extractMessageIDs(headerFirstRaw(parsedHeaders, "In-Reply-To"))
+	references = extractMessageIDs(headerFirstRaw(parsedHeaders, "References"))
+	return extID, inReplyTo, references
+}
+
+func extractThreadingHeadersFromRaw(raw string) (extID string, inReplyTo, references []string) {
+	if strings.TrimSpace(raw) == "" {
+		return "", nil, nil
+	}
+	return extractThreadingHeadersFromParsed(parseRawHeaders(raw))
+}
+
+func extractThreadingHeaders(msg proton.Message) (extID string, inReplyTo, references []string) {
+	hdrExtID, inReplyTo, references := extractThreadingHeadersFromRaw(msg.Header)
+	extID = cmp.Or(strings.Trim(strings.TrimSpace(msg.ExternalID), "<>"), hdrExtID)
+	return extID, inReplyTo, references
+}
+
 // HydrateProtonMessage decrypts a Proton Message body (without downloading attachments),
 // extracts RFC 5322 headers, builds JMAP body structure, preview, and FTS5 searchable text.
 func HydrateProtonMessage(msg proton.Message, addrKR *crypto.KeyRing) (store.HydratedBody, error) {
@@ -110,16 +133,8 @@ func HydrateProtonMessage(msg proton.Message, addrKR *crypto.KeyRing) (store.Hyd
 	}
 
 	parsedHeaders := parseRawHeaders(rawHeaders)
-
-	extID := strings.Trim(strings.TrimSpace(msg.ExternalID), "<>")
-	if extID == "" {
-		if mids := extractMessageIDs(headerFirstRaw(parsedHeaders, "Message-ID")); len(mids) > 0 {
-			extID = mids[0]
-		}
-	}
-
-	inReplyTo := extractMessageIDs(headerFirstRaw(parsedHeaders, "In-Reply-To"))
-	references := extractMessageIDs(headerFirstRaw(parsedHeaders, "References"))
+	hdrExtID, inReplyTo, references := extractThreadingHeadersFromParsed(parsedHeaders)
+	extID := cmp.Or(strings.Trim(strings.TrimSpace(msg.ExternalID), "<>"), hdrExtID)
 
 	sentAt := msg.Time
 	if dateRaw := headerFirstRaw(parsedHeaders, "Date"); dateRaw != "" {

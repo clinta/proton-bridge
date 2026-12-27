@@ -159,25 +159,28 @@ func TestStoreFullHistoryFTS5AndQueries(t *testing.T) {
 	require.Equal(t, []string{"msg-2026", "msg-trash", "msg-2019"}, unhydrated)
 
 	// Hydrate all 3 messages (100% full history).
-	require.NoError(t, st.UpdateEmailBody(ctx, "msg-2019", HydratedBody{
+	_, err = st.UpdateEmailBody(ctx, "msg-2019", HydratedBody{
 		RawHeaders: "Message-ID: <2019-tax@example.com>\r\nX-Custom-Tag: ScheduleC\r\n",
 		BodyPlain:  "Attached is your 2019 Schedule C deduction summary for quantum-widget.",
 		BodyText:   "Attached is your 2019 Schedule C deduction summary for quantum-widget.",
 		Preview:    "Attached is your 2019 Schedule C deduction summary",
-	}))
-	require.NoError(t, st.UpdateEmailBody(ctx, "msg-2026", HydratedBody{
+	})
+	require.NoError(t, err)
+	_, err = st.UpdateEmailBody(ctx, "msg-2026", HydratedBody{
 		RawHeaders:    "Message-ID: <2026-plan@example.com>\r\n",
 		BodyPlain:     "Let's hike on Saturday morning.",
 		BodyText:      "Let's hike on Saturday morning.",
 		Preview:       "Let's hike on Saturday morning.",
 		HasAttachment: true,
-	}))
-	require.NoError(t, st.UpdateEmailBody(ctx, "msg-trash", HydratedBody{
+	})
+	require.NoError(t, err)
+	_, err = st.UpdateEmailBody(ctx, "msg-trash", HydratedBody{
 		RawHeaders: "Message-ID: <trash@example.com>\r\n",
 		BodyPlain:  "quantum-widget in trash",
 		BodyText:   "quantum-widget in trash",
 		Preview:    "quantum-widget in trash",
-	}))
+	})
+	require.NoError(t, err)
 
 	hydrated, total, err := st.HydrationStats(ctx)
 	require.NoError(t, err)
@@ -299,4 +302,202 @@ func TestOrphanMailboxFallback(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	require.Equal(t, []string{proton.ArchiveLabel}, got[0].MailboxIDs)
+}
+
+func TestReferenceThreading(t *testing.T) {
+	ctx := t.Context()
+	st, err := Open(t.TempDir(), 0)
+	require.NoError(t, err)
+	defer func() { _ = st.Close() }()
+
+	_, err = st.SyncMailboxes(ctx, []proton.Label{
+		{ID: proton.InboxLabel, Name: "Inbox", Type: proton.LabelTypeSystem},
+		{ID: "lbl-old-archive", Name: "Old Archive", Type: proton.LabelTypeLabel},
+	})
+	require.NoError(t, err)
+	exposed, err := st.GetMailboxIDSet(ctx)
+	require.NoError(t, err)
+
+	// Start in default Proton mode: two unrelated same-subject notifications share Proton's ConversationID.
+	_, err = st.UpsertEmailMetadataBatch(ctx, []EmailRecord{
+		EmailFromProtonMetadata(proton.MessageMetadata{
+			ID:         "ali-2022",
+			LabelIDs:   []string{"lbl-old-archive"},
+			ExternalID: "ali-2022@aliexpress.example",
+			Subject:    "You have messages from sellers",
+			Time:       1650000000,
+		}, "conv-aliexpress", exposed),
+		EmailFromProtonMetadata(proton.MessageMetadata{
+			ID:         "ali-2026",
+			LabelIDs:   []string{proton.InboxLabel},
+			ExternalID: "ali-2026@aliexpress.example",
+			Subject:    "You have messages from sellers",
+			Time:       1770000000,
+		}, "conv-aliexpress", exposed),
+		// Actual reply chain across years.
+		EmailFromProtonMetadata(proton.MessageMetadata{
+			ID:         "gh-1",
+			LabelIDs:   []string{"lbl-old-archive"},
+			ExternalID: "gh-issue-1@github.com",
+			Subject:    "Issue #42",
+			Time:       1650000100,
+		}, "conv-gh", exposed),
+		EmailFromProtonMetadata(proton.MessageMetadata{
+			ID:         "gh-2",
+			LabelIDs:   []string{proton.InboxLabel},
+			ExternalID: "gh-comment-2@github.com",
+			Subject:    "Re: Issue #42",
+			Time:       1770000100,
+		}, "conv-gh", exposed),
+		// Two messages sharing only a missing ancestor in References.
+		EmailFromProtonMetadata(proton.MessageMetadata{
+			ID:         "sib-1",
+			LabelIDs:   []string{proton.InboxLabel},
+			ExternalID: "sib-1@example.org",
+			Subject:    "Missing root",
+			Time:       1700000001,
+		}, "conv-sib-a", exposed),
+		EmailFromProtonMetadata(proton.MessageMetadata{
+			ID:         "sib-2",
+			LabelIDs:   []string{proton.InboxLabel},
+			ExternalID: "sib-2@example.org",
+			Subject:    "Re: Missing root",
+			Time:       1700000002,
+		}, "conv-sib-b", exposed),
+	})
+	require.NoError(t, err)
+
+	_, err = st.UpdateEmailBody(ctx, "gh-2", HydratedBody{
+		ExternalID: "gh-comment-2@github.com",
+		InReplyTo:  []string{"gh-issue-1@github.com"},
+		References: []string{"gh-issue-1@github.com"},
+	})
+	require.NoError(t, err)
+	_, err = st.UpdateEmailBody(ctx, "sib-1", HydratedBody{
+		ExternalID: "sib-1@example.org",
+		References: []string{"deleted-root@example.org"},
+	})
+	require.NoError(t, err)
+	_, err = st.UpdateEmailBody(ctx, "sib-2", HydratedBody{
+		ExternalID: "sib-2@example.org",
+		References: []string{"deleted-root@example.org"},
+	})
+	require.NoError(t, err)
+
+	oldEpoch := st.Epoch()
+
+	// Switch to strict RFC reference threading.
+	rebuilt, err := st.ConfigureThreading(ctx, ThreadingReferences)
+	require.NoError(t, err)
+	require.True(t, rebuilt)
+	require.Equal(t, ThreadingReferences, st.ThreadingMode())
+	require.NotEqual(t, oldEpoch, st.Epoch(), "epoch must rotate when threading mode changes")
+
+	// Calling ConfigureThreading again with the same mode is a no-op.
+	rebuiltAgain, err := st.ConfigureThreading(ctx, ThreadingReferences)
+	require.NoError(t, err)
+	require.False(t, rebuiltAgain)
+
+	got, _, _, err := st.GetEmails(ctx, []string{"ali-2022", "ali-2026", "gh-1", "gh-2", "sib-1", "sib-2"})
+	require.NoError(t, err)
+	byID := make(map[string]EmailRecord, len(got))
+	for _, r := range got {
+		byID[r.ID] = r
+	}
+
+	// Unrelated AliExpress notifications must be in separate threads.
+	require.Equal(t, "r:ali-2022", byID["ali-2022"].ThreadID)
+	require.Equal(t, "r:ali-2026", byID["ali-2026"].ThreadID)
+	require.NotEqual(t, byID["ali-2022"].ThreadID, byID["ali-2026"].ThreadID)
+
+	// Real reply chain and shared-ancestor siblings must stay grouped under oldest email's r: ID.
+	require.Equal(t, "r:gh-1", byID["gh-1"].ThreadID)
+	require.Equal(t, "r:gh-1", byID["gh-2"].ThreadID)
+	require.Equal(t, "r:sib-1", byID["sib-1"].ThreadID)
+	require.Equal(t, "r:sib-1", byID["sib-2"].ThreadID)
+
+	// Re-upserting Proton metadata for an existing email must NOT revert threadId to Proton ConversationID.
+	_, err = st.UpsertEmailMetadata(ctx, EmailFromProtonMetadata(proton.MessageMetadata{
+		ID:         "ali-2026",
+		LabelIDs:   []string{proton.InboxLabel},
+		ExternalID: "ali-2026@aliexpress.example",
+		Subject:    "You have messages from sellers",
+		Unread:     true,
+		Time:       1770000000,
+	}, "conv-aliexpress", exposed), false)
+	require.NoError(t, err)
+
+	gotAli, _, _, err := st.GetEmails(ctx, []string{"ali-2026"})
+	require.NoError(t, err)
+	require.Equal(t, "r:ali-2026", gotAli[0].ThreadID)
+
+	// Incremental arrival of a new reply with In-Reply-To joins existing thread immediately.
+	replyRec := EmailFromProtonMetadata(proton.MessageMetadata{
+		ID:         "gh-3",
+		LabelIDs:   []string{proton.InboxLabel},
+		ExternalID: "gh-comment-3@github.com",
+		Subject:    "Re: Issue #42",
+		Time:       1770000200,
+	}, "conv-gh-different", exposed)
+	replyRec.InReplyTo = []string{"gh-comment-2@github.com"}
+	_, err = st.UpsertEmailMetadata(ctx, replyRec, false)
+	require.NoError(t, err)
+
+	gotGH3, _, _, err := st.GetEmails(ctx, []string{"gh-3"})
+	require.NoError(t, err)
+	require.Equal(t, "r:gh-1", gotGH3[0].ThreadID)
+
+	// Out-of-order hydration / bridge message merges two previously separate threads and records changes.
+	_, err = st.UpsertEmailMetadataBatch(ctx, []EmailRecord{
+		EmailFromProtonMetadata(proton.MessageMetadata{
+			ID:         "ooo-1",
+			LabelIDs:   []string{proton.InboxLabel},
+			ExternalID: "ooo-1@example.net",
+			Subject:    "Thread X",
+			Time:       1770000300,
+		}, "conv-x", exposed),
+		EmailFromProtonMetadata(proton.MessageMetadata{
+			ID:         "ooo-2",
+			LabelIDs:   []string{proton.InboxLabel},
+			ExternalID: "ooo-2@example.net",
+			Subject:    "Re: Thread X",
+			Time:       1770000400,
+		}, "conv-x", exposed),
+	})
+	require.NoError(t, err)
+
+	// Before hydration ooo-2 has its own thread; hydrating it with In-Reply-To merges it into r:ooo-1.
+	ct, err := st.UpdateEmailBody(ctx, "ooo-2", HydratedBody{
+		ExternalID: "ooo-2@example.net",
+		InReplyTo:  []string{"ooo-1@example.net"},
+	})
+	require.NoError(t, err)
+	require.NotEmpty(t, ct["Email"])
+	require.NotEmpty(t, ct["Thread"])
+	require.NotEmpty(t, ct["Mailbox"])
+
+	gotOOO, _, _, err := st.GetEmails(ctx, []string{"ooo-1", "ooo-2"})
+	require.NoError(t, err)
+	require.Equal(t, "r:ooo-1", gotOOO[0].ThreadID)
+	require.Equal(t, "r:ooo-1", gotOOO[1].ThreadID)
+
+	// A bridge message linking two existing multi-message threads merges loser into winner.
+	bridgeRec := EmailFromProtonMetadata(proton.MessageMetadata{
+		ID:         "bridge-msg",
+		LabelIDs:   []string{proton.InboxLabel},
+		ExternalID: "bridge@example.net",
+		Subject:    "Re: Merged",
+		Time:       1770000500,
+	}, "conv-bridge", exposed)
+	bridgeRec.References = []string{"gh-issue-1@github.com", "ooo-1@example.net"}
+	bridgeCT, err := st.UpsertEmailMetadata(ctx, bridgeRec, false)
+	require.NoError(t, err)
+	require.NotEmpty(t, bridgeCT["Email"])
+	require.NotEmpty(t, bridgeCT["Thread"])
+
+	threads, notFound, _, err := st.GetThreads(ctx, []string{"r:gh-1", "r:ooo-1"})
+	require.NoError(t, err)
+	require.Equal(t, []string{"r:ooo-1"}, notFound, "merged loser thread must no longer exist")
+	require.Len(t, threads, 1)
+	require.Equal(t, []string{"gh-1", "gh-2", "gh-3", "ooo-1", "ooo-2", "bridge-msg"}, threads[0].EmailIDs)
 }

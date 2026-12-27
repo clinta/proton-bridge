@@ -19,6 +19,7 @@ package jmap
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -251,6 +252,18 @@ func (a *AccountService) Start(ctx context.Context, group *orderedtasks.OrderedC
 	st, err := store.Open(a.dataDir, a.server.cfg.BlobCacheMaxBytes)
 	if err != nil {
 		return fmt.Errorf("open jmap store for user %s: %w", a.userID, err)
+	}
+	rebuilt, err := st.ConfigureThreading(ctx, a.server.cfg.ThreadingMode)
+	if err != nil {
+		_ = st.Close()
+		return fmt.Errorf("configure jmap threading for user %s: %w", a.userID, err)
+	}
+	if rebuilt {
+		a.log.WithFields(logrus.Fields{
+			"mode":  st.ThreadingMode(),
+			"epoch": st.Epoch(),
+		}).Info("Applied JMAP threading mode")
+		a.server.BumpSessionState()
 	}
 	a.store = st
 
@@ -764,7 +777,14 @@ func (a *AccountService) decryptAndStoreBody(ctx context.Context, msg proton.Mes
 		_ = a.store.MarkHydrateError(ctx, msg.ID, err.Error())
 		return err
 	}
-	return a.store.UpdateEmailBody(ctx, msg.ID, hydrated)
+	ct, err := a.store.UpdateEmailBody(ctx, msg.ID, hydrated)
+	if err != nil {
+		return err
+	}
+	if len(ct) > 0 {
+		a.publishState(ct)
+	}
+	return nil
 }
 
 func (a *AccountService) withUserKR(fn func(userKR *crypto.KeyRing) error) error {
@@ -904,12 +924,43 @@ func (a *AccountService) HandleMessageEvents(ctx context.Context, evts []proton.
 		case proton.EventCreate:
 			convID, _ := a.hook.LookupConversationID(ev.Message.ID)
 			rec := store.EmailFromProtonMetadata(ev.Message, convID, exposedMboxes)
+
+			// In strict RFC reference-threading mode, fetch full message headers before
+			// exposing a brand-new email so its initial threadId already reflects
+			// In-Reply-To / References (some JMAP clients do not re-thread an email after first sync).
+			var (
+				fullMsg  proton.Message
+				haveFull bool
+			)
+			if a.store.ThreadingMode() == store.ThreadingReferences && a.client != nil {
+				if msg, fErr := a.client.GetMessage(ctx, ev.Message.ID); fErr == nil {
+					fullMsg = msg
+					haveFull = true
+					extID, irt, refs := extractThreadingHeaders(msg)
+					rec.ExternalID = cmp.Or(extID, rec.ExternalID)
+					rec.InReplyTo = irt
+					rec.References = refs
+				} else {
+					a.log.WithError(fErr).WithField("emailID", ev.Message.ID).Debug("Failed to eagerly fetch message headers for reference threading; deferring to backfill")
+				}
+			}
+
 			ct, err := a.store.UpsertEmailMetadata(ctx, rec, false)
 			if err != nil {
 				return err
 			}
 			maps.Copy(changedTypes, ct)
-			needBackfill = true
+
+			if haveFull {
+				if bErr := a.decryptAndStoreBody(ctx, fullMsg); bErr != nil {
+					a.log.WithError(bErr).WithField("emailID", ev.Message.ID).Debug("Eager body hydration failed on EventCreate")
+					if isTransientAPIError(bErr) {
+						needBackfill = true
+					}
+				}
+			} else {
+				needBackfill = true
+			}
 
 		case proton.EventUpdate, proton.EventUpdateFlags:
 			invalidate := ev.Action == proton.EventUpdate && (ev.Message.IsDraft() || ev.Message.Flags.Has(proton.MessageFlagSent))

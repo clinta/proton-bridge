@@ -1326,22 +1326,24 @@ func TestJMAPMail_AstraRegressions(t *testing.T) {
 	}, "reply body", nil)
 	_, err = u.acct.store.UpsertEmailMetadata(ctx, store.EmailFromProtonMetadata(u.fake.messages["msg-exact"].MessageMetadata, "conv-1", nil), false)
 	require.NoError(t, err)
-	require.NoError(t, u.acct.store.UpdateEmailBody(ctx, "msg-exact", store.HydratedBody{
+	_, err = u.acct.store.UpdateEmailBody(ctx, "msg-exact", store.HydratedBody{
 		ExternalID: "target-id@example.test",
 		RawHeaders: u.fake.messages["msg-exact"].Header,
 		Preview:    "original body",
 		BodyPlain:  "original body",
 		BodyText:   "original body",
-	}))
+	})
+	require.NoError(t, err)
 	_, err = u.acct.store.UpsertEmailMetadata(ctx, store.EmailFromProtonMetadata(u.fake.messages["msg-reply"].MessageMetadata, "conv-1", nil), false)
 	require.NoError(t, err)
-	require.NoError(t, u.acct.store.UpdateEmailBody(ctx, "msg-reply", store.HydratedBody{
+	_, err = u.acct.store.UpdateEmailBody(ctx, "msg-reply", store.HydratedBody{
 		ExternalID: "reply-id@example.test",
 		RawHeaders: u.fake.messages["msg-reply"].Header,
 		Preview:    "reply body",
 		BodyPlain:  "reply body",
 		BodyText:   "reply body",
-	}))
+	})
+	require.NoError(t, err)
 
 	qResp := callJMAP([][]any{
 		{"Email/query", map[string]any{
@@ -1408,4 +1410,90 @@ func TestJMAPMail_AstraRegressions(t *testing.T) {
 	require.NoError(t, srv.DeleteUserData("disconnected-ghost"))
 	_, statErr := os.Stat(ghostDir)
 	require.True(t, os.IsNotExist(statErr))
+}
+
+func TestJMAPReferenceThreadingEventCreate(t *testing.T) {
+	ctx := t.Context()
+	srv := NewServer(Config{
+		ListenAddr:    "127.0.0.1:0",
+		DataDir:       t.TempDir(),
+		ThreadingMode: store.ThreadingReferences,
+	}, async.NoopPanicHandler{})
+	u := setupTestUser(t, srv, "user-ref", "alice@proton.test", "Alice", "secret-pass")
+	require.NoError(t, u.acct.syncLabels(ctx))
+
+	_, err := u.acct.store.ConfigureThreading(ctx, store.ThreadingReferences)
+	require.NoError(t, err)
+
+	// Seed an initial archived notification and an initial replyable email.
+	u.fake.addEncryptedMessage(t, proton.Message{
+		MessageMetadata: proton.MessageMetadata{
+			ID:         "m-ali-old",
+			ExternalID: "ali-old@seller.test",
+			Subject:    "You have messages from sellers",
+			LabelIDs:   []string{proton.ArchiveLabel, proton.AllMailLabel},
+			Time:       1650000000,
+		},
+		MIMEType: rfc822.TextPlain,
+		Header:   "Message-ID: <ali-old@seller.test>\r\nSubject: You have messages from sellers\r\n",
+	}, "old notification", nil)
+	u.fake.addEncryptedMessage(t, proton.Message{
+		MessageMetadata: proton.MessageMetadata{
+			ID:         "m-parent",
+			ExternalID: "parent@thread.test",
+			Subject:    "Project kickoff",
+			LabelIDs:   []string{proton.InboxLabel, proton.AllMailLabel},
+			Time:       1700000000,
+		},
+		MIMEType: rfc822.TextPlain,
+		Header:   "Message-ID: <parent@thread.test>\r\nSubject: Project kickoff\r\n",
+	}, "initial message", nil)
+
+	require.NoError(t, u.acct.HandleMessageEvents(ctx, []proton.MessageEvent{
+		{EventItem: proton.EventItem{ID: "m-ali-old", Action: proton.EventCreate}, Message: u.fake.messages["m-ali-old"].MessageMetadata},
+		{EventItem: proton.EventItem{ID: "m-parent", Action: proton.EventCreate}, Message: u.fake.messages["m-parent"].MessageMetadata},
+	}))
+
+	// Now arrive:
+	// 1. A new unrelated notification with the same subject (no In-Reply-To / References).
+	// 2. A real reply to m-parent with In-Reply-To: <parent@thread.test>.
+	u.fake.addEncryptedMessage(t, proton.Message{
+		MessageMetadata: proton.MessageMetadata{
+			ID:         "m-ali-new",
+			ExternalID: "ali-new@seller.test",
+			Subject:    "You have messages from sellers",
+			LabelIDs:   []string{proton.InboxLabel, proton.AllMailLabel},
+			Time:       1770000000,
+		},
+		MIMEType: rfc822.TextPlain,
+		Header:   "Message-ID: <ali-new@seller.test>\r\nSubject: You have messages from sellers\r\n",
+	}, "new notification", nil)
+	u.fake.addEncryptedMessage(t, proton.Message{
+		MessageMetadata: proton.MessageMetadata{
+			ID:         "m-child",
+			ExternalID: "child@thread.test",
+			Subject:    "Re: Project kickoff",
+			LabelIDs:   []string{proton.InboxLabel, proton.AllMailLabel},
+			Time:       1770000100,
+		},
+		MIMEType: rfc822.TextPlain,
+		Header:   "Message-ID: <child@thread.test>\r\nIn-Reply-To: <parent@thread.test>\r\nReferences: <parent@thread.test>\r\nSubject: Re: Project kickoff\r\n",
+	}, "sounds great", nil)
+
+	require.NoError(t, u.acct.HandleMessageEvents(ctx, []proton.MessageEvent{
+		{EventItem: proton.EventItem{ID: "m-ali-new", Action: proton.EventCreate}, Message: u.fake.messages["m-ali-new"].MessageMetadata},
+		{EventItem: proton.EventItem{ID: "m-child", Action: proton.EventCreate}, Message: u.fake.messages["m-child"].MessageMetadata},
+	}))
+
+	recs, _, _, err := u.acct.store.GetEmails(ctx, []string{"m-ali-old", "m-ali-new", "m-parent", "m-child"})
+	require.NoError(t, err)
+	byID := make(map[string]store.EmailRecord, len(recs))
+	for _, r := range recs {
+		byID[r.ID] = r
+	}
+
+	require.NotEqual(t, byID["m-ali-old"].ThreadID, byID["m-ali-new"].ThreadID, "same-subject notifications without RFC reply headers must not be grouped")
+	require.Equal(t, "r:m-parent", byID["m-parent"].ThreadID)
+	require.Equal(t, "r:m-parent", byID["m-child"].ThreadID, "reply must receive parent's RFC threadId immediately on EventCreate")
+	require.True(t, byID["m-child"].BodyHydrated, "eager fetch on EventCreate should also hydrate the body")
 }

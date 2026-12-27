@@ -1475,6 +1475,20 @@ func (a *AccountService) indexCreatedProtonMessage(ctx context.Context, msg prot
 	exposedMboxes, _ := a.store.GetMailboxIDSet(ctx)
 	convID, _ := a.hook.LookupConversationID(msg.ID)
 	rec := store.EmailFromProtonMetadata(msg.MessageMetadata, convID, exposedMboxes)
+	if a.store.ThreadingMode() == store.ThreadingReferences {
+		extID, irt, refs := extractThreadingHeaders(msg)
+		if len(irt) == 0 && len(refs) == 0 {
+			if rawDraft, ok, _ := a.store.ReadDraftRaw(msg.ID); ok && len(rawDraft) > 0 {
+				dExt, dIRT, dRefs := extractThreadingHeadersFromRaw(string(rawDraft))
+				extID = cmp.Or(extID, dExt)
+				irt = dIRT
+				refs = dRefs
+			}
+		}
+		rec.ExternalID = cmp.Or(extID, rec.ExternalID)
+		rec.InReplyTo = irt
+		rec.References = refs
+	}
 	ct, _ := a.store.UpsertEmailMetadata(ctx, rec, false)
 	if msg.Body != "" {
 		_ = a.decryptAndStoreBody(ctx, msg)

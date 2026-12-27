@@ -18,6 +18,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -744,32 +745,72 @@ func (s *Store) UpsertEmailMetadataBatch(ctx context.Context, recs []EmailRecord
 
 func (s *Store) upsertEmailMetadataTx(ctx context.Context, tx *sql.Tx, rec EmailRecord, invalidateBody bool) (map[string]string, error) {
 	var (
-		prevDeleted      int
-		prevBlobID       string
-		prevThreadID     string
-		prevUnread       int
-		prevStarred      int
-		prevIsDraft      int
-		prevIsReplied    int
-		prevIsForwarded  int
-		prevSubject      string
-		prevSize         int64
-		prevBodyHydrated int
-		prevBodyText     string
+		prevDeleted        int
+		prevBlobID         string
+		prevThreadID       string
+		prevExternalID     string
+		prevInReplyToJSON  string
+		prevReferencesJSON string
+		prevUnread         int
+		prevStarred        int
+		prevIsDraft        int
+		prevIsReplied      int
+		prevIsForwarded    int
+		prevSubject        string
+		prevSize           int64
+		prevBodyHydrated   int
+		prevBodyText       string
 	)
 	err := tx.QueryRowContext(ctx,
-		`SELECT deleted, blob_id, thread_id, unread, starred, is_draft, is_replied, is_forwarded, subject, size, body_hydrated, body_text
+		`SELECT deleted, blob_id, thread_id, external_id, in_reply_to_json, references_json,
+		        unread, starred, is_draft, is_replied, is_forwarded, subject, size, body_hydrated, body_text
 		 FROM emails WHERE id = ?`, rec.ID,
-	).Scan(&prevDeleted, &prevBlobID, &prevThreadID, &prevUnread, &prevStarred, &prevIsDraft,
-		&prevIsReplied, &prevIsForwarded, &prevSubject, &prevSize, &prevBodyHydrated, &prevBodyText)
+	).Scan(&prevDeleted, &prevBlobID, &prevThreadID, &prevExternalID, &prevInReplyToJSON, &prevReferencesJSON,
+		&prevUnread, &prevStarred, &prevIsDraft, &prevIsReplied, &prevIsForwarded, &prevSubject, &prevSize,
+		&prevBodyHydrated, &prevBodyText)
 
 	isNew := errors.Is(err, sql.ErrNoRows) || prevDeleted == 1
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
 
-	// Preserve existing thread_id if caller passed a fallback equal to rec.ID and we already knew a real ConversationID.
-	if !isNew && rec.ThreadID == rec.ID && prevThreadID != "" && prevThreadID != rec.ID {
+	changedTypes := make(map[string]string)
+
+	inReplyToJSON := mustJSON(rec.InReplyTo)
+	referencesJSON := mustJSON(rec.References)
+	hasNewExtID := rec.ExternalID != "" && rec.ExternalID != prevExternalID
+	hasNewIRT := len(rec.InReplyTo) > 0 && inReplyToJSON != prevInReplyToJSON
+	hasNewRefs := len(rec.References) > 0 && referencesJSON != prevReferencesJSON
+
+	if s.threadingMode == ThreadingReferences {
+		if isNew || hasNewExtID || hasNewIRT || hasNewRefs || !strings.HasPrefix(prevThreadID, "r:") {
+			curTID := ""
+			effIRT := rec.InReplyTo
+			effRefs := rec.References
+			if !isNew {
+				curTID = prevThreadID
+				if !invalidateBody {
+					if len(effIRT) == 0 && prevInReplyToJSON != "" && prevInReplyToJSON != "[]" && prevInReplyToJSON != "null" {
+						_ = json.Unmarshal([]byte(prevInReplyToJSON), &effIRT)
+					}
+					if len(effRefs) == 0 && prevReferencesJSON != "" && prevReferencesJSON != "[]" && prevReferencesJSON != "null" {
+						_ = json.Unmarshal([]byte(prevReferencesJSON), &effRefs)
+					}
+				}
+			}
+			resolvedTID, mergeCT, err := s.resolveReferenceThreadTx(
+				ctx, tx, rec.ID, curTID, cmp.Or(rec.ExternalID, prevExternalID), effIRT, effRefs,
+			)
+			if err != nil {
+				return nil, err
+			}
+			rec.ThreadID = resolvedTID
+			maps.Copy(changedTypes, mergeCT)
+		} else {
+			rec.ThreadID = prevThreadID
+		}
+	} else if !isNew && rec.ThreadID == rec.ID && prevThreadID != "" && prevThreadID != rec.ID && !strings.HasPrefix(prevThreadID, "r:") {
+		// Preserve existing thread_id if caller passed a fallback equal to rec.ID and we already knew a real ConversationID.
 		rec.ThreadID = prevThreadID
 	}
 
@@ -831,6 +872,7 @@ func (s *Store) upsertEmailMetadataTx(ctx context.Context, tx *sql.Tx, rec Email
 	hasAttInt := boolToInt(rec.HasAttachment)
 
 	metaChanged := isNew || invalidateBody || mboxesChanged ||
+		hasNewExtID || hasNewIRT || hasNewRefs ||
 		prevThreadID != rec.ThreadID ||
 		prevUnread != unreadInt ||
 		prevStarred != starredInt ||
@@ -841,6 +883,9 @@ func (s *Store) upsertEmailMetadataTx(ctx context.Context, tx *sql.Tx, rec Email
 		prevSize != rec.Size
 
 	if !metaChanged {
+		if len(changedTypes) > 0 {
+			return changedTypes, nil
+		}
 		return nil, nil
 	}
 
@@ -876,8 +921,9 @@ func (s *Store) upsertEmailMetadataTx(ctx context.Context, tx *sql.Tx, rec Email
 			from_search, to_search, cc_search, bcc_search,
 			flags, unread, starred, is_draft, is_replied, is_forwarded,
 			received_at, sent_at, size, has_attachment,
+			in_reply_to_json, references_json,
 			body_hydrated, deleted
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
 		ON CONFLICT(id) DO UPDATE SET
 			blob_id = excluded.blob_id,
 			thread_id = excluded.thread_id,
@@ -904,6 +950,8 @@ func (s *Store) upsertEmailMetadataTx(ctx context.Context, tx *sql.Tx, rec Email
 			sent_at = CASE WHEN emails.body_hydrated = 1 AND excluded.body_hydrated = 1 THEN emails.sent_at ELSE excluded.sent_at END,
 			size = excluded.size,
 			has_attachment = CASE WHEN emails.body_hydrated = 1 AND excluded.body_hydrated = 1 THEN emails.has_attachment ELSE excluded.has_attachment END,
+			in_reply_to_json = CASE WHEN excluded.in_reply_to_json != '[]' THEN excluded.in_reply_to_json ELSE emails.in_reply_to_json END,
+			references_json = CASE WHEN excluded.references_json != '[]' THEN excluded.references_json ELSE emails.references_json END,
 			body_hydrated = excluded.body_hydrated,
 			hydrate_error = CASE WHEN excluded.body_hydrated = 0 THEN '' ELSE emails.hydrate_error END,
 			deleted = 0
@@ -913,6 +961,7 @@ func (s *Store) upsertEmailMetadataTx(ctx context.Context, tx *sql.Tx, rec Email
 		fromSearch, toSearch, ccSearch, bccSearch,
 		rec.Flags, unreadInt, starredInt, draftInt, repliedInt, forwardedInt,
 		rec.ReceivedAt, rec.SentAt, rec.Size, hasAttInt,
+		inReplyToJSON, referencesJSON,
 		bodyHydrated,
 	); err != nil {
 		return nil, err
@@ -933,8 +982,6 @@ func (s *Store) upsertEmailMetadataTx(ctx context.Context, tx *sql.Tx, rec Email
 	if err := upsertEmailFTSTx(ctx, tx, rec.ID, rec.Subject, fromSearch, toSearch, ccSearch, bccSearch, prevBodyText); err != nil {
 		return nil, err
 	}
-
-	changedTypes := make(map[string]string)
 
 	action := "updated"
 	if isNew {
@@ -960,9 +1007,21 @@ func (s *Store) upsertEmailMetadataTx(ctx context.Context, tx *sql.Tx, rec Email
 	}
 	changedTypes["Thread"] = s.FormatState(threadSeq)
 
+	if !isNew && prevThreadID != "" && prevThreadID != rec.ThreadID {
+		var prevRem int
+		_ = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM emails WHERE deleted = 0 AND thread_id = ?`, prevThreadID).Scan(&prevRem)
+		prevAction := "updated"
+		if prevRem == 0 {
+			prevAction = "destroyed"
+		}
+		if prevSeq, err := s.recordChangeTx(ctx, tx, "Thread", prevThreadID, prevAction); err == nil {
+			changedTypes["Thread"] = s.FormatState(prevSeq)
+		}
+	}
+
 	// Record Mailbox count updates for any affected mailbox.
 	affectedMboxes := make(map[string]struct{})
-	if isNew || prevUnread != unreadInt || mboxesChanged {
+	if isNew || prevUnread != unreadInt || mboxesChanged || prevThreadID != rec.ThreadID {
 		for mid := range prevMboxes {
 			affectedMboxes[mid] = struct{}{}
 		}
@@ -982,26 +1041,29 @@ func (s *Store) upsertEmailMetadataTx(ctx context.Context, tx *sql.Tx, rec Email
 }
 
 // UpdateEmailBody stores hydrated headers, MIME structure, preview, and FTS5 body text for emailID.
-func (s *Store) UpdateEmailBody(ctx context.Context, emailID string, body HydratedBody) error {
+// When reference threading is active and newly hydrated headers attach the email to an existing
+// thread or bridge multiple threads, it updates thread_id and returns the changed JMAP states.
+func (s *Store) UpdateEmailBody(ctx context.Context, emailID string, body HydratedBody) (map[string]string, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var subject, fromSearch, toSearch, ccSearch, bccSearch string
+	var prevThreadID, prevExternalID, subject, fromSearch, toSearch, ccSearch, bccSearch string
 	err = tx.QueryRowContext(ctx,
-		`SELECT subject, from_search, to_search, cc_search, bcc_search FROM emails WHERE id = ? AND deleted = 0`,
+		`SELECT thread_id, external_id, subject, from_search, to_search, cc_search, bcc_search
+		 FROM emails WHERE id = ? AND deleted = 0`,
 		emailID,
-	).Scan(&subject, &fromSearch, &toSearch, &ccSearch, &bccSearch)
+	).Scan(&prevThreadID, &prevExternalID, &subject, &fromSearch, &toSearch, &ccSearch, &bccSearch)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	inReplyToJSON := mustJSON(body.InReplyTo)
@@ -1038,14 +1100,80 @@ func (s *Store) UpdateEmailBody(ctx context.Context, emailID string, body Hydrat
 		boolToInt(body.HasAttachment),
 		emailID,
 	); err != nil {
-		return err
+		return nil, err
 	}
 
 	if err := upsertEmailFTSTx(ctx, tx, emailID, subject, fromSearch, toSearch, ccSearch, bccSearch, body.BodyText); err != nil {
-		return err
+		return nil, err
 	}
 
-	return tx.Commit()
+	changedTypes := make(map[string]string)
+	if s.threadingMode == ThreadingReferences {
+		resolvedTID, mergeCT, err := s.resolveReferenceThreadTx(
+			ctx, tx, emailID, prevThreadID, cmp.Or(body.ExternalID, prevExternalID), body.InReplyTo, body.References,
+		)
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(changedTypes, mergeCT)
+
+		if resolvedTID != prevThreadID {
+			if _, err := tx.ExecContext(ctx, `UPDATE emails SET thread_id = ? WHERE id = ?`, resolvedTID, emailID); err != nil {
+				return nil, err
+			}
+			emailSeq, err := s.recordChangeTx(ctx, tx, "Email", emailID, "updated")
+			if err != nil {
+				return nil, err
+			}
+			changedTypes["Email"] = s.FormatState(emailSeq)
+
+			tUpdSeq, err := s.recordChangeTx(ctx, tx, "Thread", resolvedTID, "updated")
+			if err != nil {
+				return nil, err
+			}
+			changedTypes["Thread"] = s.FormatState(tUpdSeq)
+
+			var prevRem int
+			_ = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM emails WHERE deleted = 0 AND thread_id = ?`, prevThreadID).Scan(&prevRem)
+			prevAction := "updated"
+			if prevRem == 0 {
+				prevAction = "destroyed"
+			}
+			if tPrevSeq, err := s.recordChangeTx(ctx, tx, "Thread", prevThreadID, prevAction); err == nil {
+				changedTypes["Thread"] = s.FormatState(tPrevSeq)
+			}
+
+			mbRows, err := tx.QueryContext(ctx, `SELECT mailbox_id FROM email_mailboxes WHERE email_id = ?`, emailID)
+			if err != nil {
+				return nil, err
+			}
+			var mboxIDs []string
+			for mbRows.Next() {
+				var mid string
+				if err := mbRows.Scan(&mid); err != nil {
+					_ = mbRows.Close()
+					return nil, err
+				}
+				mboxIDs = append(mboxIDs, mid)
+			}
+			_ = mbRows.Close()
+			if err := mbRows.Err(); err != nil {
+				return nil, err
+			}
+			for _, mid := range mboxIDs {
+				mbSeq, err := s.recordChangeTx(ctx, tx, "Mailbox", mid, "updated")
+				if err != nil {
+					return nil, err
+				}
+				changedTypes["Mailbox"] = s.FormatState(mbSeq)
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return changedTypes, nil
 }
 
 // MarkHydrateError records a non-transient body hydration error so the backfill worker skips it.
@@ -1113,6 +1241,9 @@ func (s *Store) softDeleteEmailTx(ctx context.Context, tx *sql.Tx, emailID strin
 		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM email_keywords WHERE email_id = ?`, emailID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM email_thread_refs WHERE email_id = ?`, emailID); err != nil {
 		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM emails_fts WHERE rowid = ?`, rowID); err != nil {

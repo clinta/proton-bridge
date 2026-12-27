@@ -21,13 +21,16 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/ProtonMail/proton-bridge/v3/internal/services/jmap/store"
 )
 
 const (
-	EnvListenAddr  = "PROTON_BRIDGE_JMAP_LISTEN"
-	EnvBaseURL     = "PROTON_BRIDGE_JMAP_BASE_URL"
-	EnvBlobCacheMB = "PROTON_BRIDGE_JMAP_BLOB_CACHE_MB"
-	EnvBackfillMax = "PROTON_BRIDGE_JMAP_BACKFILL_CONCURRENCY"
+	EnvListenAddr    = "PROTON_BRIDGE_JMAP_LISTEN"
+	EnvBaseURL       = "PROTON_BRIDGE_JMAP_BASE_URL"
+	EnvBlobCacheMB   = "PROTON_BRIDGE_JMAP_BLOB_CACHE_MB"
+	EnvBackfillMax   = "PROTON_BRIDGE_JMAP_BACKFILL_CONCURRENCY"
+	EnvThreadingMode = "PROTON_BRIDGE_JMAP_THREADING"
 
 	defaultBlobCacheMB = 512
 	defaultBackfillMax = 6
@@ -54,6 +57,11 @@ type Config struct {
 	// BackfillConcurrency limits global concurrent GetMessage calls across all accounts
 	// during background full-history body indexing.
 	BackfillConcurrency int
+
+	// ThreadingMode controls how JMAP threadId values are assigned:
+	//   - "proton" (default): use Proton's server-assigned ConversationID
+	//   - "references": strict RFC 5322 Message-ID / In-Reply-To / References threading
+	ThreadingMode string
 }
 
 // ConfigFromEnv loads JMAP server configuration from environment variables.
@@ -64,6 +72,7 @@ func ConfigFromEnv(dataDir string) Config {
 		DataDir:             dataDir,
 		BlobCacheMaxBytes:   defaultBlobCacheMB * 1024 * 1024,
 		BackfillConcurrency: defaultBackfillMax,
+		ThreadingMode:       store.NormalizeThreadingMode(os.Getenv(EnvThreadingMode)),
 	}
 
 	if v := strings.TrimSpace(os.Getenv(EnvBlobCacheMB)); v != "" {

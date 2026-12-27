@@ -60,10 +60,11 @@ type Store struct {
 	cacheDir          string
 	blobCacheMaxBytes int64
 
-	db      *sql.DB
-	writeMu sync.Mutex
-	blobMu  sync.Mutex
-	epoch   string
+	db            *sql.DB
+	writeMu       sync.Mutex
+	blobMu        sync.Mutex
+	epoch         string
+	threadingMode string
 }
 
 // Open initializes or opens a user's JMAP SQLite store and blob directories under dir.
@@ -98,6 +99,7 @@ func Open(dir string, blobCacheMaxBytes int64) (*Store, error) {
 		cacheDir:          cacheDir,
 		blobCacheMaxBytes: blobCacheMaxBytes,
 		db:                db,
+		threadingMode:     ThreadingProton,
 	}
 
 	if err := s.initSchema(); err != nil {
@@ -576,6 +578,16 @@ CREATE TABLE IF NOT EXISTS email_keywords (
 	PRIMARY KEY (email_id, keyword)
 );
 CREATE INDEX IF NOT EXISTS idx_email_keywords_kw ON email_keywords(keyword, email_id);
+
+CREATE TABLE IF NOT EXISTS email_thread_refs (
+	msg_id    TEXT NOT NULL,
+	thread_id TEXT NOT NULL,
+	email_id  TEXT NOT NULL,
+	PRIMARY KEY (msg_id, email_id)
+);
+CREATE INDEX IF NOT EXISTS idx_email_thread_refs_msgid ON email_thread_refs(msg_id);
+CREATE INDEX IF NOT EXISTS idx_email_thread_refs_thread ON email_thread_refs(thread_id);
+CREATE INDEX IF NOT EXISTS idx_email_thread_refs_email ON email_thread_refs(email_id);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS emails_fts USING fts5(
 	email_id UNINDEXED,
